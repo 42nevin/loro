@@ -1087,6 +1087,28 @@ impl OpLog {
                 ),
             > + '_,
     ) {
+        self.iter_from_replay_base_causally_filtered(from, from_frontiers, to, to_frontiers, None)
+    }
+
+    /// Filter yielded changes before materializing their complete causal context.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn iter_from_replay_base_causally_filtered(
+        &self,
+        from: &VersionVector,
+        from_frontiers: &Frontiers,
+        to: &VersionVector,
+        to_frontiers: &Frontiers,
+        container_filter: Option<ContainerIdx>,
+    ) -> (
+        ReplayBase,
+        impl Iterator<
+                Item = (
+                    BlockChangeRef,
+                    (Counter, Counter),
+                    Rc<RefCell<VersionVector>>,
+                ),
+            > + '_,
+    ) {
         let mut merged_vv = from.clone();
         merged_vv.merge(to);
         loro_common::debug!("to_frontiers={:?} vv={:?}", &to_frontiers, to);
@@ -1198,13 +1220,9 @@ impl OpLog {
                 is_critical: replay_base_is_critical,
                 concurrent_containers,
             },
-            std::iter::from_fn(move || {
+            std::iter::from_fn(move || loop {
                 if let Some(inner) = &node {
-                    let mut inner_vv = vv.borrow_mut();
-                    // FIXME: PERF: it looks slow for large vv, like 10000+ entries
-                    inner_vv.clear();
-                    let causal_vv = self.dag.ensure_vv_for(&inner.data);
-                    inner_vv.extend_to_include_vv(causal_vv.iter());
+                    let dag_node = inner.data.clone();
                     let peer = inner.data.peer;
                     let cnt = inner
                         .data
@@ -1222,11 +1240,20 @@ impl OpLog {
                         cur_cnt = 0;
                     }
 
+                    if container_filter
+                        .is_some_and(|idx| !change.ops.iter().any(|op| op.container == idx))
+                    {
+                        continue;
+                    }
+                    let mut inner_vv = vv.borrow_mut();
+                    inner_vv.clear();
+                    let causal_vv = self.dag.ensure_vv_for(&dag_node);
+                    inner_vv.extend_to_include_vv(causal_vv.iter());
                     inner_vv.extend_to_include_end_id(change.id);
 
-                    Some((change, (cnt, dag_node_end), vv.clone()))
+                    return Some((change, (cnt, dag_node_end), vv.clone()));
                 } else {
-                    None
+                    return None;
                 }
             }),
         )

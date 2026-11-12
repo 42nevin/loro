@@ -1019,31 +1019,53 @@ pub fn shrink_frontiers(last_ids: &Frontiers, dag: &AppDag) -> Result<Frontiers,
         last_ids
     };
 
+    // Resolve all candidates during one walk per retained head.
+    let mut remaining: FxHashMap<PeerID, Counter> =
+        last_ids.iter().map(|id| (id.peer, id.counter)).collect();
     let mut frontiers = Vec::new();
-    // Iterate from the greatest lamport to the smallest
-    last_ids.sort_by_key(|x| x.lamport);
+    last_ids.sort_by_key(|id| id.lamport);
+    let mut oldest_remaining = 0;
     for id in last_ids.iter().rev() {
-        let mut should_insert = true;
-        let mut len = 0;
-        // travel backward because they have more similar lamport
-        for f_id in frontiers.iter().rev() {
-            dag.travel_ancestors(*f_id, &mut |x| {
-                len += 1;
-                if x.contains_id(id.id()) {
-                    should_insert = false;
-                    ControlFlow::Break(())
-                } else if x.lamport_last() < id.lamport {
-                    // Already travel to a node with smaller lamport, no need to continue, we are sure two ops are concurrent now
+        if remaining.remove(&id.peer).is_none() {
+            continue;
+        }
+        frontiers.push(id.id());
+        if remaining.is_empty() {
+            break;
+        }
+        dag.travel_ancestors(id.id(), &mut |node| {
+            while oldest_remaining < last_ids.len()
+                && !remaining.contains_key(&last_ids[oldest_remaining].peer)
+            {
+                oldest_remaining += 1;
+            }
+            if oldest_remaining == last_ids.len()
+                || node.lamport_last() < last_ids[oldest_remaining].lamport
+            {
+                return ControlFlow::Break(());
+            }
+            if let Some(&counter) = remaining.get(&node.peer) {
+                if node.contains_id(ID::new(node.peer, counter)) {
+                    remaining.remove(&node.peer);
+                }
+            }
+            if remaining.is_empty() {
+                return ControlFlow::Break(());
+            }
+            if let Some(vv) = node.vv.as_ref() {
+                // This cache describes the node's start. Its own operations
+                // were checked above; the vector resolves all older candidates.
+                // Do not descend this path, but preserve other queued branches.
+                remaining.retain(|&peer, &mut counter| !vv.includes_id(ID::new(peer, counter)));
+                if remaining.is_empty() {
                     ControlFlow::Break(())
                 } else {
-                    ControlFlow::Continue(())
+                    ControlFlow::Continue(false)
                 }
-            });
-        }
-
-        if should_insert {
-            frontiers.push(id.id());
-        }
+            } else {
+                ControlFlow::Continue(true)
+            }
+        });
     }
 
     Ok(frontiers.into())

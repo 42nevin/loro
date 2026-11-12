@@ -875,7 +875,7 @@ impl AppDag {
     pub(crate) fn travel_ancestors(
         &self,
         id: ID,
-        f: &mut dyn FnMut(&AppDagNode) -> ControlFlow<()>,
+        f: &mut dyn FnMut(&AppDagNode) -> ControlFlow<(), bool>,
     ) {
         struct PendingNode(AppDagNode);
         impl PartialEq for PendingNode {
@@ -902,8 +902,10 @@ impl AppDag {
         let mut pending: BinaryHeap<PendingNode> = BinaryHeap::new();
         pending.push(PendingNode(self.get(id).unwrap()));
         while let Some(PendingNode(node)) = pending.pop() {
-            if f(&node).is_break() {
-                break;
+            match f(&node) {
+                ControlFlow::Break(()) => break,
+                ControlFlow::Continue(false) => continue,
+                ControlFlow::Continue(true) => {}
             }
 
             for dep in node.deps.iter() {
@@ -1337,6 +1339,9 @@ impl AppDag {
     }
 
     pub fn vv_to_frontiers(&self, vv: &VersionVector) -> Frontiers {
+        if vv == &self.vv {
+            return self.frontiers.clone();
+        }
         if vv.is_empty() {
             return Default::default();
         }
