@@ -16,7 +16,7 @@ pub struct ArenaCloneWork {
 
 thread_local! {
     static WORK: RefCell<Option<BTreeMap<&'static str, ArenaCloneWork>>> =
-        RefCell::new(None);
+        const { RefCell::new(None) };
 }
 
 /// Begin observations for the current thread.
