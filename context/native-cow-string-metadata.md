@@ -167,7 +167,7 @@ only on this owner's map path for the same causal start, preserving the cold
 history shortcut without a shared mutable cell.
 
 Persistent fork additions use main's `imbl` dependency; there is no parallel
-`im` implementation. The public/internal Loro manifests directly name the
+`im` implementation. The public/internal Loro and delta manifests directly name the
 in-tree `generic-btree`, whose manifest directly names the instrumented
 `loro-thunderdome`. Cargo does not propagate a dependency workspace's patches,
 so these path edges are required for a Git dependency to carry the actual COW
