@@ -18,6 +18,12 @@ use crate::{
     ContainerDiff, DiffEvent, DocDiff, LoroDoc, Subscription,
 };
 
+#[cfg(test)]
+mod atomicity_tests;
+pub(crate) mod movable_list;
+#[cfg(test)]
+mod split_span_tests;
+
 /// A batch of diffs.
 ///
 /// You can use `loroDoc.apply_diff(diff)` to apply the diff to the document.
@@ -112,6 +118,36 @@ impl DiffBatch {
             } else {
                 self.cid_to_events.insert(id.clone(), diff.clone());
                 self.order.push(id.clone());
+            }
+        }
+    }
+
+    /// Inverses run in sequence, so a later inverse map write must win even
+    /// when it restores a value with an older operation timestamp.
+    fn compose_inverse(&mut self, other: Self) {
+        if other.cid_to_events.is_empty() {
+            return;
+        }
+        if self.cid_to_events.is_empty() {
+            *self = other;
+            return;
+        }
+        assert_eq!(
+            self.full_state, other.full_state,
+            "cannot compose a full-state DiffBatch with an incremental one"
+        );
+
+        for (id, diff) in other.into_iter() {
+            if let Some(this_diff) = self.cid_to_events.get_mut(&id) {
+                match (this_diff, diff) {
+                    (Diff::Map(a), Diff::Map(b)) => {
+                        a.updated.extend(b.updated);
+                    }
+                    (a, b) => a.compose_ref(&b),
+                }
+            } else {
+                self.cid_to_events.insert(id.clone(), diff);
+                self.order.push(id);
             }
         }
     }
@@ -221,6 +257,7 @@ fn transform_cursor(
 pub struct UndoManager {
     peer: Arc<AtomicU64>,
     container_remap: Arc<Mutex<FxHashMap<ContainerID, ContainerID>>>,
+    element_remap: Mutex<movable_list::ElementRemap>,
     inner: Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>,
     _peer_id_change_sub: Subscription,
     _undo_sub: Subscription,
@@ -395,6 +432,16 @@ impl Stack {
         None
     }
 
+    /// Peek the top-most StackItem's counter span without modifying the stack.
+    ///
+    /// Returns None if the stack is empty.
+    fn peek_top_span(&self) -> Option<CounterSpan> {
+        self.stack
+            .iter()
+            .rev()
+            .find_map(|(items, _)| items.back().map(|item| item.span))
+    }
+
     pub fn pop(&mut self) -> Option<(StackItem, Arc<Mutex<DiffBatch>>)> {
         while self.stack.back().unwrap().0.is_empty() && self.stack.len() > 1 {
             let (_, diff) = self.stack.pop_back().unwrap();
@@ -420,6 +467,16 @@ impl Stack {
 
     pub fn push(&mut self, span: CounterSpan, meta: UndoItemMeta) {
         self.push_with_merge(span, meta, false, None)
+    }
+
+    fn restore_popped(&mut self, item: StackItem, remote_diff: &Arc<Mutex<DiffBatch>>) {
+        let last = self.stack.back_mut().unwrap();
+        assert!(
+            Arc::ptr_eq(&last.1, remote_diff),
+            "failed undo lost its remote-diff row"
+        );
+        last.0.push_back(item);
+        self.size += 1;
     }
 
     pub fn push_with_merge(
@@ -498,7 +555,7 @@ impl Stack {
     }
 
     pub fn transform_based_on_this_delta(&mut self, diff: &DiffBatch) {
-        if self.is_empty() {
+        if self.stack.is_empty() {
             return;
         }
         let remote_diff = &mut self.stack.back_mut().unwrap().1;
@@ -602,16 +659,25 @@ impl UndoManagerInner {
     }
 
     fn record_checkpoint(this: &RefCell<Self>, latest_counter: Counter, event: Option<DiffEvent>) {
+        Self::record_checkpoint_at(this, latest_counter, event, None);
+    }
+
+    fn record_checkpoint_at(
+        this: &RefCell<Self>,
+        latest_counter: Counter,
+        event: Option<DiffEvent>,
+        now: Option<Timestamp>,
+    ) {
         let previous_counter = this.borrow().next_counter;
 
-        if Some(latest_counter) == this.borrow().next_counter {
+        if Some(latest_counter) == previous_counter {
             return;
         }
 
-        if this.borrow().next_counter.is_none() {
+        let Some(previous) = previous_counter else {
             this.borrow_mut().next_counter = Some(latest_counter);
             return;
-        }
+        };
 
         if let Some(group) = &mut this.borrow_mut().group {
             event.iter().for_each(|e| {
@@ -621,8 +687,8 @@ impl UndoManagerInner {
             });
         }
 
-        let now = get_sys_timestamp() as Timestamp;
-        let span = CounterSpan::new(this.borrow().next_counter.unwrap(), latest_counter);
+        let now = now.unwrap_or_else(|| get_sys_timestamp() as Timestamp);
+        let span = CounterSpan::new(previous, latest_counter);
         let meta = this
             .borrow()
             .on_push
@@ -632,8 +698,9 @@ impl UndoManagerInner {
 
         let mut this = this.borrow_mut();
         let this: &mut Self = &mut this;
-        // Wether the change is within the accepted merge interval
-        let in_merge_interval = now - this.last_undo_time < this.merge_interval_in_ms;
+        // A backwards wall clock must not merge otherwise separate undo items.
+        let elapsed = now - this.last_undo_time;
+        let in_merge_interval = (0..this.merge_interval_in_ms).contains(&elapsed);
 
         // If group is active, but there is nothing in the group, don't merge
         // If the group is active and it's not the first push in the group, merge
@@ -648,18 +715,27 @@ impl UndoManagerInner {
 
         let should_merge = !this.undo_stack.is_empty() && (in_merge_interval || group_should_merge);
 
+        let previous_len = this.undo_stack.len();
         if should_merge {
             this.undo_stack
                 .push_with_merge(span, meta, true, this.group.as_ref());
         } else {
-            this.last_undo_time = now;
             this.undo_stack.push(span, meta);
+        }
+        // A requested merge can still create an item (e.g. after an import).
+        // Only an actual merge keeps the previous item's window.
+        if this.undo_stack.len() > previous_len {
+            this.last_undo_time = now;
         }
 
         this.next_counter = Some(latest_counter);
         this.redo_stack.clear();
-        while this.undo_stack.len() > this.max_stack_size {
-            this.undo_stack.pop_front();
+        this.trim_undo_stack();
+    }
+
+    fn trim_undo_stack(&mut self) {
+        while self.undo_stack.len() > self.max_stack_size {
+            self.undo_stack.pop_front();
         }
     }
 }
@@ -763,6 +839,11 @@ impl UndoManager {
             inner.undo_stack.clear();
             inner.redo_stack.clear();
             inner.next_counter = Some(id.counter);
+            if inner.group.is_some() {
+                // The stacks were cleared, so an active group starts over from
+                // the new peer's counter, like a group started now.
+                inner.group = Some(UndoGroup::new(id.counter));
+            }
             peer_clone2.store(id.peer, std::sync::atomic::Ordering::Relaxed);
             true
         }));
@@ -770,6 +851,7 @@ impl UndoManager {
         UndoManager {
             peer,
             container_remap: remap_containers,
+            element_remap: Mutex::new(FxHashMap::default()),
             inner,
             _peer_id_change_sub: sub,
             _undo_sub: undo_sub,
@@ -806,7 +888,10 @@ impl UndoManager {
     }
 
     pub fn set_max_undo_steps(&self, size: usize) {
-        self.inner.lock().borrow_mut().max_stack_size = size;
+        let inner = self.inner.lock();
+        let mut inner = inner.borrow_mut();
+        inner.max_stack_size = size;
+        inner.trim_undo_stack();
     }
 
     pub fn add_exclude_origin_prefix(&self, prefix: &str) {
@@ -826,6 +911,9 @@ impl UndoManager {
         Ok(())
     }
 
+    /// Consume at most one undo item, even if its transformed inverse is a no-op.
+    /// Returns whether local operations were generated; use `can_undo` to check
+    /// whether history remains after a `false` result.
     #[instrument(skip_all)]
     pub fn undo(&self) -> LoroResult<bool> {
         self.perform(
@@ -835,6 +923,8 @@ impl UndoManager {
         )
     }
 
+    /// Consume at most one redo item, including a no-op. A `false` result means
+    /// no local operations were generated, not necessarily an empty redo stack.
     #[instrument(skip_all)]
     pub fn redo(&self) -> LoroResult<bool> {
         self.perform(
@@ -854,6 +944,7 @@ impl UndoManager {
             return Ok(false);
         }
         let doc = &self.doc.clone();
+        let _exclusive = doc.txn.lock_exclusive();
         // When in the undo/redo loop, the new undo/redo stack item should restore the selection
         // to the state it was in before the item that was popped two steps ago from the stack.
         //
@@ -909,7 +1000,7 @@ impl UndoManager {
         // rather than using the current selection directly.
         self.record_new_checkpoint()?;
         let end_counter = get_counter_end(doc, self.peer());
-        let mut top = {
+        let top = {
             let lock = self.inner.lock();
             let mut inner = lock.borrow_mut();
             inner.processing_undo = true;
@@ -920,7 +1011,9 @@ impl UndoManager {
         };
 
         let mut executed = false;
-        while let Some((mut span, remote_diff)) = top {
+        // A no-op still consumes this item. Never cross its history boundary
+        // to undo/redo an unrelated edit in the same call.
+        if let Some((mut span, remote_diff)) = top {
             let mut next_push_selection = None;
             {
                 let inner = self.inner.clone();
@@ -942,13 +1035,13 @@ impl UndoManager {
                         });
                     },
                     &mut rejected_step,
+                    &mut self.element_remap.lock(),
                 ) {
                     Ok(c) => c,
-                    // The step would recreate a container of an unknown type
-                    // (the only `ArgErr` of `undo_internal`). Nothing was
-                    // applied; drop the step instead of retrying it forever or
-                    // undoing the next step in its place.
-                    Err(e @ LoroError::ArgErr(_)) => {
+                    // Keep the documented unknown-container policy: consume a
+                    // prechecked unsupported step and rebase older history.
+                    // Application errors, including other ArgErrs, are retried.
+                    Err(e @ LoroError::ArgErr(_)) if rejected_step.is_some() => {
                         // Its changes stay in the doc: rebase the steps before
                         // it over them, like over remote changes
                         if let Some(mut changes) = rejected_step {
@@ -960,7 +1053,7 @@ impl UndoManager {
                     }
                     Err(e) => {
                         get_stack(&mut self.inner.lock().borrow_mut())
-                            .push(span.span, span.meta);
+                            .restore_popped(span, &remote_diff);
                         return Err(e);
                     }
                 };
@@ -1015,15 +1108,11 @@ impl UndoManager {
                     meta.cursors = inner;
                 }
 
-                get_opposite(&mut inner.borrow_mut())
-                    .push(CounterSpan::new(end_counter, new_counter), meta);
-                inner.borrow_mut().next_counter = Some(new_counter);
+                let mut inner = inner.borrow_mut();
+                get_opposite(&mut inner).push(CounterSpan::new(end_counter, new_counter), meta);
+                inner.trim_undo_stack();
+                inner.next_counter = Some(new_counter);
                 executed = true;
-                break;
-            } else {
-                // continue to pop the undo item as this undo is a no-op
-                top = get_stack(&mut self.inner.lock().borrow_mut()).pop();
-                continue;
             }
         }
 
@@ -1054,6 +1143,20 @@ impl UndoManager {
     /// Get the metadata of the top redo stack item, if any.
     pub fn top_redo_meta(&self) -> Option<UndoItemMeta> {
         self.inner.lock().borrow().redo_stack.peek_top_meta()
+    }
+
+    /// Get the counter span of the top undo stack item, if any.
+    ///
+    /// A span that equals the one passed to `on_push` identifies the pushed item, also when
+    /// the push evicted the oldest item at the stack size limit. A push merged into the
+    /// previous item extends that item's span instead.
+    pub fn top_undo_span(&self) -> Option<CounterSpan> {
+        self.inner.lock().borrow().undo_stack.peek_top_span()
+    }
+
+    /// Get the counter span of the top redo stack item, if any.
+    pub fn top_redo_span(&self) -> Option<CounterSpan> {
+        self.inner.lock().borrow().redo_stack.peek_top_span()
     }
 
     /// Get the value associated with the top undo stack item, if any.
@@ -1131,7 +1234,7 @@ impl UndoManager {
 /// - `spans`: A vector of tuples where each tuple contains an `IdSpan` and its associated `Frontiers`.
 ///   - `IdSpan`: Represents a span of operations identified by an ID.
 ///   - `Frontiers`: Represents the deps of the given id_span
-/// - `latest_frontiers`: The latest frontiers of the document
+/// - `last_frontiers_or_last_bi`: The latest frontiers, or the precomputed final forward diff
 /// - `calc_diff`: A closure that takes two `Frontiers` and calculates the difference between them, returning a `DiffBatch`.
 ///
 /// # Returns
@@ -1150,9 +1253,15 @@ pub(crate) fn undo(
     // For each continuous span_i:
     //
     // 1. a. Calculate the event of checkout from id_span.last to id_span.deps, call it Ai. It undo the ops in the current span.
-    //    b. Calculate A'i = Ai + T(Ci-1, Ai) if i > 0, otherwise A'i = Ai.
+    //    b. Calculate A'i = Ai + Ci-1 if i > 0, otherwise A'i = Ai.
+    //       Ci-1 is based at this span's deps, exactly where Ai ends, so compose directly.
     //       NOTE: A'i can undo the ops in the current span and the previous spans, if it's applied on the id_span.last version.
-    // 2. Calculate the event of checkout from id_span.last to [the next span's last id] or [the latest version], call it Bi.
+    // 2. Calculate the checkout from id_span.last to the next span's deps, call it Bi.
+    //    These deps include this span's last op because a peer's ops are causally ordered.
+    //    Bi crosses only the other peers' ops between spans. Taking Ci through the next
+    //    span's own ops and back through their inverse is lossy: restored runs can be
+    //    reordered (#1245), or intermediate text can survive the undo (#1228).
+    //    For the last span only, Bi goes to the latest version (or uses the supplied diff).
     // 3. Transform event A'i based on Bi, call it Ci
     // 4. If span_i is the last span, apply Ci to the current state.
 
@@ -1180,27 +1289,29 @@ pub(crate) fn undo(
             let stack_diff_batch;
             let event_b_i = 'block: {
                 let next = if i + 1 < spans.len() {
-                    spans[i + 1].0.id_last().into()
+                    &spans[i + 1].1
                 } else {
                     match last_frontiers_or_last_bi {
-                        Either::Left(last_frontiers) => last_frontiers.clone(),
-                        Either::Right(right) => break 'block right,
+                        Either::Left(last_frontiers) => last_frontiers,
+                        Either::Right(right) => break 'block Some(right),
                     }
                 };
-                stack_diff_batch = Some(calc_diff(&this_id_span.id_last().into(), &next));
-                stack_diff_batch.as_ref().unwrap()
+                let from = Frontiers::from_id(this_id_span.id_last());
+                if &from == next {
+                    break 'block None;
+                }
+                stack_diff_batch = calc_diff(&from, next);
+                Some(&stack_diff_batch)
             };
 
             // println!("event_b_i: {:?}", event_b_i);
 
             // event_a_prime can undo the ops in the current span and the previous spans
-            let mut event_a_prime = if let Some(mut last_ci) = last_ci.take() {
+            let mut event_a_prime = if let Some(last_ci) = last_ci.take() {
                 // ------------------------------------------------------------------------------
-                // 1.b Transform and apply Ci-1 based on Ai, call it A'i
+                // 1.b Apply Ci-1 after Ai, call it A'i
                 // ------------------------------------------------------------------------------
-                last_ci.transform(&event_a_i, true);
-
-                event_a_i.compose(&last_ci);
+                event_a_i.compose_inverse(last_ci);
                 event_a_i
             } else {
                 event_a_i
@@ -1211,7 +1322,9 @@ pub(crate) fn undo(
             // --------------------------------------------------
             // 3. Transform event A'_i based on B_i, call it C_i
             // --------------------------------------------------
-            event_a_prime.transform(event_b_i, true);
+            if let Some(event_b_i) = event_b_i {
+                event_a_prime.transform(event_b_i, true);
+            }
 
             // println!("event_a_prime: {:?}", event_a_prime);
 
@@ -1221,4 +1334,106 @@ pub(crate) fn undo(
     }
 
     last_ci.unwrap()
+}
+
+#[cfg(test)]
+mod merge_timer_tests {
+    use super::*;
+    use loro_common::ContainerType;
+
+    fn manager() -> RefCell<UndoManagerInner> {
+        let mut inner = UndoManagerInner::new(0);
+        inner.merge_interval_in_ms = 500;
+        RefCell::new(inner)
+    }
+
+    fn record(inner: &RefCell<UndoManagerInner>, counter: Counter, now: Timestamp) {
+        UndoManagerInner::record_checkpoint_at(inner, counter, None, Some(now));
+    }
+
+    #[test]
+    fn first_item_starts_its_own_merge_window() {
+        let inner = manager();
+        record(&inner, 1, 100);
+        assert_eq!(inner.borrow().last_undo_time, 100);
+        record(&inner, 2, 550);
+        assert_eq!(inner.borrow().undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn merged_edits_keep_the_original_window() {
+        let inner = manager();
+        record(&inner, 1, 100_000);
+        record(&inner, 2, 100_300);
+        assert_eq!(inner.borrow().undo_stack.len(), 1);
+        assert_eq!(inner.borrow().last_undo_time, 100_000);
+        record(&inner, 3, 100_600);
+        assert_eq!(inner.borrow().undo_stack.len(), 2);
+        assert_eq!(inner.borrow().last_undo_time, 100_600);
+    }
+
+    #[test]
+    fn remote_diff_starts_a_new_merge_window() {
+        let inner = manager();
+        record(&inner, 1, 100_000);
+        // A remote import leaves a diff on the row containing the old item.
+        let mut diff = crate::event::TextDiff::default();
+        diff.insert_value(0, "remote".into(), Default::default());
+        {
+            let inner = inner.borrow();
+            let mut remote_diff = inner.undo_stack.stack.back().unwrap().1.lock();
+            let cid = ContainerID::new_root("text", ContainerType::Text);
+            remote_diff
+                .cid_to_events
+                .insert(cid.clone(), Diff::Text(diff));
+            remote_diff.order.push(cid);
+        }
+        record(&inner, 2, 100_300);
+        assert_eq!(inner.borrow().undo_stack.len(), 2);
+        assert_eq!(inner.borrow().last_undo_time, 100_300);
+        record(&inner, 3, 100_600);
+        let inner = inner.borrow();
+        assert_eq!(inner.undo_stack.len(), 2);
+        assert_eq!(
+            inner.undo_stack.peek_top_span(),
+            Some(CounterSpan::new(1, 3))
+        );
+    }
+
+    #[test]
+    fn noncontiguous_span_starts_a_new_merge_window() {
+        let inner = manager();
+        record(&inner, 1, 100_000);
+        inner.borrow_mut().next_counter = Some(2);
+        record(&inner, 3, 100_300);
+        assert_eq!(inner.borrow().last_undo_time, 100_300);
+        record(&inner, 4, 100_600);
+        let inner = inner.borrow();
+        assert_eq!(inner.undo_stack.len(), 2);
+        assert_eq!(
+            inner.undo_stack.peek_top_span(),
+            Some(CounterSpan::new(2, 4))
+        );
+    }
+
+    #[test]
+    fn empty_tail_row_starts_a_new_merge_window() {
+        let inner = manager();
+        record(&inner, 1, 100_000);
+        record(&inner, 2, 100_600);
+        inner
+            .borrow_mut()
+            .undo_stack
+            .stack
+            .push_back(Default::default());
+        record(&inner, 3, 100_900);
+        assert_eq!(inner.borrow().last_undo_time, 100_900);
+        record(&inner, 4, 101_200);
+        let inner = inner.borrow();
+        assert_eq!(inner.undo_stack.len(), 3);
+        assert_eq!(
+            inner.undo_stack.peek_top_span(),
+            Some(CounterSpan::new(2, 4))
+        );
+    }
 }

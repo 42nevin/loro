@@ -3,12 +3,27 @@ fn init() {
     dev_utils::setup_test_log();
 }
 
+mod concurrent_import;
+mod full_tracker_reuse;
 mod import_atomicity;
+mod lazy_history;
 mod op_count;
 mod replay_base;
-mod concurrent_import;
+mod text_arena_growth;
 
 use crate::{op::ListSlice, LoroValue};
+
+/// Two-way sync of two docs.
+pub(crate) fn exchange(a: &crate::LoroDoc, b: &crate::LoroDoc) {
+    let ua = a
+        .export(crate::loro::ExportMode::updates(&b.oplog_vv()))
+        .unwrap();
+    let ub = b
+        .export(crate::loro::ExportMode::updates(&a.oplog_vv()))
+        .unwrap();
+    a.import(&ub).unwrap();
+    b.import(&ua).unwrap();
+}
 
 pub const PROPTEST_FACTOR_10: usize = 1;
 pub const PROPTEST_FACTOR_1: usize = 0;
@@ -36,3 +51,4 @@ fn size_of() {
     println!("ContainerID {}", std::mem::size_of::<ContainerID>());
     println!("InternalString {}", std::mem::size_of::<InternalString>());
 }
+mod undo_atomicity;

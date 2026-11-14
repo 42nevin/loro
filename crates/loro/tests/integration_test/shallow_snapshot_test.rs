@@ -523,7 +523,8 @@ fn shallow_doc_accepts_cross_peer_op_whose_deps_include_boundary() -> anyhow::Re
         .as_single()
         .expect("incoming change must have one id");
     let mut update = incoming
-        .export_json_updates_without_peer_compression(&before_incoming, &incoming.oplog_vv());
+        .export_json_updates_without_peer_compression(&before_incoming, &incoming.oplog_vv())
+        .unwrap();
     assert_eq!(update.changes.len(), 1);
     let actual_deps = &mut update.changes[0].deps;
     assert_eq!(actual_deps.as_slice(), &[retained]);

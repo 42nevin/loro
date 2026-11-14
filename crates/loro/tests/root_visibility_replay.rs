@@ -67,14 +67,17 @@ fn every_import_path_agrees() {
 
     let from_json = LoroDoc::new();
     from_json
-        .import_json_updates(a.export_json_updates(&Default::default(), &a.oplog_vv()))
+        .import_json_updates(
+            a.export_json_updates(&Default::default(), &a.oplog_vv())
+                .unwrap(),
+        )
         .unwrap();
     assert_eq!(value(&from_json), expected, "json");
 
     let detached = LoroDoc::new();
     detached.detach();
     detached.import(&updates).unwrap();
-    detached.attach();
+    detached.try_attach().unwrap();
     assert_eq!(value(&detached), expected, "detached import + attach");
 
     // Into a doc that already has content of its own.

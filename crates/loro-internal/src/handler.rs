@@ -5,8 +5,7 @@ use crate::{
         idx::ContainerIdx,
         list::list_op::{DeleteSpan, DeleteSpanWithId, ListOp},
         richtext::{
-            richtext_state::PosType, RichtextState, StyleKey, StyleOp, TextIdRun,
-            TextStyleInfoFlag,
+            richtext_state::PosType, RichtextState, StyleKey, StyleOp, TextIdRun, TextStyleInfoFlag,
         },
     },
     cursor::{Cursor, Side},
@@ -23,8 +22,8 @@ use append_only_bytes::BytesSlice;
 use enum_as_inner::EnumAsInner;
 use generic_btree::rle::HasLength;
 use loro_common::{
-    ContainerID, ContainerType, IdFull, InternalString, LoroError, LoroResult, LoroValue, PeerID,
-    TreeID, ID,
+    CompactIdLp, ContainerID, ContainerType, IdFull, IdLp, InternalString, LoroError, LoroResult,
+    LoroValue, PeerID, TreeID, ID,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -278,17 +277,13 @@ fn ensure_no_unknown_container_in_attached(handler: &Handler) -> LoroResult<()> 
         Handler::List(l) => check_children(l.get_value()),
         Handler::MovableList(l) => check_children(l.get_value()),
         Handler::Tree(t) => {
-            fn check_nodes(
-                t: &TreeHandler,
-                nodes: Vec<crate::TreeNodeWithChildren>,
-            ) -> LoroResult<()> {
-                for node in nodes {
-                    ensure_no_unknown_container_in_attached(&Handler::Map(t.get_meta(node.id)?))?;
-                    check_nodes(t, node.children)?;
-                }
-                Ok(())
+            let mut pending = t.get_all_hierarchy_nodes_under(TreeParentId::Root);
+            pending.reverse();
+            while let Some(mut node) = pending.pop() {
+                ensure_no_unknown_container_in_attached(&Handler::Map(t.get_meta(node.id)?))?;
+                pending.extend(std::mem::take(&mut node.children).into_iter().rev());
             }
-            check_nodes(t, t.get_all_hierarchy_nodes_under(TreeParentId::Root))
+            Ok(())
         }
         Handler::Text(_) => Ok(()),
         #[cfg(feature = "counter")]
@@ -1230,6 +1225,19 @@ impl HandlerTrait for Handler {
     }
 }
 
+/// The parent map is already a mergeable container whose ancestors' names together reach
+/// [`loro_common::MAX_MERGEABLE_ANCESTOR_NAME_BYTES`].
+fn mergeable_too_deep_error(parent: &ContainerID) -> LoroError {
+    LoroError::ArgErr(
+        format!(
+            "Cannot create a mergeable child of {parent}: mergeable containers are nested \
+             too deeply (their names exceed {} bytes together)",
+            loro_common::MAX_MERGEABLE_ANCESTOR_NAME_BYTES
+        )
+        .into_boxed_str(),
+    )
+}
+
 impl Handler {
     fn apply_map_container_diff_value(
         map: &MapHandler,
@@ -1242,6 +1250,9 @@ impl Handler {
             let parent_id = map.id();
             let kind = old_id.container_type();
             let new_id = ContainerID::new_mergeable(&parent_id, key, kind);
+            if !new_id.is_mergeable() {
+                return Err(mergeable_too_deep_error(&parent_id));
+            }
             let marker = loro_common::mergeable_marker(&parent_id, key, kind);
             map.insert_without_skipping(key, marker)?;
             // The deterministic cid may still hold hidden state, while the child's diff in
@@ -2788,13 +2799,9 @@ impl TextHandler {
         let old_str = self.to_string();
         let new = text.chars().map(|x| x as u32).collect::<Vec<u32>>();
         let old = old_str.chars().map(|x| x as u32).collect::<Vec<u32>>();
-        diff(
-            &mut OperateProxy::new(text_update::DiffHook::new(self, &new)),
-            options,
-            &old,
-            &new,
-        )?;
-        Ok(())
+        let mut proxy = OperateProxy::new(text_update::DiffHook::new(self, &new));
+        let result = diff(&mut proxy, options, &old, &new);
+        proxy.unwrap().finish(result)
     }
 
     pub fn update_by_line(
@@ -2805,12 +2812,9 @@ impl TextHandler {
         let hook = text_update::DiffHookForLine::new(self, text);
         let old_lines = hook.get_old_arr().to_vec();
         let new_lines = hook.get_new_arr().to_vec();
-        diff(
-            &mut OperateProxy::new(hook),
-            options,
-            &old_lines,
-            &new_lines,
-        )
+        let mut proxy = OperateProxy::new(hook);
+        let result = diff(&mut proxy, options, &old_lines, &new_lines);
+        proxy.unwrap().finish(result)
     }
 
     #[allow(clippy::inherent_to_string)]
@@ -2916,9 +2920,9 @@ impl TextHandler {
     pub fn get_text_id_runs(&self) -> Option<Vec<TextIdRun>> {
         match &self.inner {
             MaybeDetached::Detached(_) => None,
-            MaybeDetached::Attached(a) => Some(
-                a.with_state(|state| state.as_richtext_state().unwrap().get_text_id_runs()),
-            ),
+            MaybeDetached::Attached(a) => {
+                Some(a.with_state(|state| state.as_richtext_state().unwrap().get_text_id_runs()))
+            }
         }
     }
 
@@ -2945,7 +2949,8 @@ impl TextHandler {
                         continue;
                     }
 
-                    let next_attr = span.attributes.to_option_map();
+                    // Compare effective styles here; incremental diffs must keep null removals.
+                    let next_attr = span.attributes.to_option_map_without_null_value();
                     match delta.last_mut() {
                         Some(TextDelta::Insert { insert, attributes })
                             if &next_attr == attributes =>
@@ -4419,6 +4424,78 @@ impl MovableListHandler {
         self.delete_with_txn(txn, 0, self.len())
     }
 
+    /// Id of the element currently visible at `pos`.
+    ///
+    /// The id is assigned from the insert op and does not change when the
+    /// element is moved or its value is set.
+    ///
+    /// This is not the slot id a cursor anchors. [`Self::get_cursor`] anchors
+    /// the list item at a position (`{ peer, counter }`), which is the same
+    /// kind of id [`crate::handler::ListHandler::get_id_at`] returns for a
+    /// list. A move allocates a new list item and leaves this element id in
+    /// place.
+    ///
+    /// Returns `None` when the container is not attached to a document, or when
+    /// `pos` is past the last visible element. Does not panic.
+    pub fn get_elem_id_at(&self, pos: usize) -> Option<IdLp> {
+        match &self.inner {
+            MaybeDetached::Detached(_) => None,
+            MaybeDetached::Attached(a) => a.with_state(|state| {
+                let list = state.as_movable_list_state().unwrap();
+                // The length query treats `len` as the end cursor and can
+                // land on the last leaf. A user index is only valid below `len`.
+                if pos >= list.len() {
+                    return None;
+                }
+                list.get_elem_id_at(pos, IndexType::ForUser)
+                    .map(|id| id.to_id())
+            }),
+        }
+    }
+
+    /// User index of the visible element `id`, if it is in the current state.
+    ///
+    /// `id` is an element id, not the slot id from [`Self::get_cursor`] or
+    /// [`crate::handler::ListHandler::get_id_at`]. An unknown id, a deleted
+    /// element's id, and an id that cannot be a lamport id
+    /// (`lamport == u32::MAX`) return `None`. A detached container has no
+    /// element ids and returns `None`. Does not panic.
+    pub fn get_index_of_elem_id(&self, id: IdLp) -> Option<usize> {
+        let elem_id = CompactIdLp::try_from(id).ok()?;
+        match &self.inner {
+            MaybeDetached::Detached(_) => None,
+            MaybeDetached::Attached(a) => a.with_state(|state| {
+                state
+                    .as_movable_list_state()
+                    .unwrap()
+                    .get_index_of_elem(elem_id)
+            }),
+        }
+    }
+
+    /// Element ids of the values visible in the current state, in user order.
+    ///
+    /// A document checked out to an old version, a detached document, a
+    /// state-only snapshot, and a shallow document all report the elements
+    /// visible at the version their state is on. A detached container is not
+    /// in a document and returns an empty vec. Does not panic. These are
+    /// element ids, not the slot ids [`Self::get_cursor`] anchors or
+    /// [`crate::handler::ListHandler::get_id_at`] returns.
+    pub fn get_elem_ids(&self) -> Vec<IdLp> {
+        match &self.inner {
+            MaybeDetached::Detached(_) => Vec::new(),
+            MaybeDetached::Attached(a) => a.with_state(|state| {
+                let list = state.as_movable_list_state().unwrap();
+                (0..list.len())
+                    .filter_map(|index| {
+                        list.get_elem_id_at(index, IndexType::ForUser)
+                            .map(|id| id.to_id())
+                    })
+                    .collect()
+            }),
+        }
+    }
+
     pub fn get_creator_at(&self, pos: usize) -> Option<PeerID> {
         match &self.inner {
             MaybeDetached::Detached(_) => None,
@@ -4643,6 +4720,40 @@ impl MapHandler {
         }
     }
 
+    /// Snapshot map values for JSONPath without allocating owned key strings.
+    /// Keep key-bound marker translation and release the state lock before callbacks.
+    #[cfg(feature = "jsonpath")]
+    pub(crate) fn for_each_value_for_path<I>(&self, mut f: I)
+    where
+        I: FnMut(ValueOrHandler),
+    {
+        match &self.inner {
+            // Detached callbacks retain the public iterator's original lock behavior.
+            MaybeDetached::Detached(_) => self.for_each(|_, value| f(value)),
+            MaybeDetached::Attached(inner) => {
+                let temp = inner.with_doc_state(|state| {
+                    state
+                        .get_map_entries(inner.container_idx)
+                        .into_iter()
+                        .map(|(key, value)| {
+                            let translated = loro_common::translate_mergeable_marker_value(
+                                &inner.id,
+                                key.as_ref(),
+                                value,
+                            );
+                            value_to_value_or_handler(inner, translated)
+                        })
+                        .collect::<Vec<_>>()
+                });
+
+                // Preserve the original value clone/drop sequence around each callback.
+                for value in temp.into_iter() {
+                    f(value.clone());
+                }
+            }
+        }
+    }
+
     pub fn get_child_handler(&self, key: &str) -> LoroResult<Handler> {
         match &self.inner {
             MaybeDetached::Detached(m) => {
@@ -4795,6 +4906,9 @@ impl MapHandler {
         }
 
         let cid = ContainerID::new_mergeable(&parent.id, key, child.kind());
+        if !cid.is_mergeable() {
+            return Err(mergeable_too_deep_error(&parent.id));
+        }
         let marker = loro_common::mergeable_marker(&parent.id, key, child.kind());
 
         // Idempotent-skip on same marker: `MapHandler::get` translates markers to Container, so
@@ -4992,13 +5106,13 @@ fn with_txn<R>(doc: &LoroDoc, f: impl FnOnce(&mut Transaction) -> LoroResult<R>)
     loop {
         if let Some(txn) = &mut *txn {
             return f(txn);
-        } else if cfg!(target_arch = "wasm32") || !doc.can_edit() {
+        } else if !doc.can_edit() {
             return Err(LoroError::AutoCommitNotStarted);
         } else {
             drop(txn);
             #[cfg(loom)]
             loom::thread::yield_now();
-            doc.start_auto_commit();
+            doc.try_start_auto_commit()?;
             txn = doc.txn.lock();
         }
     }

@@ -321,13 +321,14 @@ impl SsTableBuilder {
                 )
             })
             .unwrap_or_default();
+        let block_cache = new_block_cache(self.meta.len());
         SsTable {
             data: Bytes::from(buf),
             first_key,
             last_key,
             meta: self.meta.into(),
             meta_offset: meta_offset as usize,
-            block_cache: new_block_cache(),
+            block_cache,
         }
     }
 }
@@ -344,11 +345,13 @@ impl quick_cache::Weighter<usize, Arc<Block>> for BlockDataWeighter {
     }
 }
 
-fn new_block_cache() -> BlockCache {
+/// `table_blocks` sizes what the cache reserves up front: a process can hold many small tables.
+fn new_block_cache(table_blocks: usize) -> BlockCache {
     #[cfg(feature = "clone_work")]
     crate::clone_work::cache_created();
-    let estimated_blocks =
+    let max_blocks =
         (BLOCK_CACHE_MAX_BYTES / crate::MemKvStore::DEFAULT_BLOCK_SIZE as u64) as usize;
+    let estimated_blocks = table_blocks.clamp(1, max_blocks);
     BlockCache::with_weighter(estimated_blocks, BLOCK_CACHE_MAX_BYTES, BlockDataWeighter)
 }
 
@@ -374,7 +377,7 @@ impl Clone for SsTable {
             last_key: self.last_key.clone(),
             meta: self.meta.clone(),
             meta_offset: self.meta_offset,
-            block_cache: new_block_cache(),
+            block_cache: new_block_cache(self.meta.len()),
         }
     }
 }
@@ -466,13 +469,14 @@ impl SsTable {
                     .unwrap_or(meta.last().map(|m| m.first_key.clone()).unwrap_or_default())
             })
             .unwrap_or_default();
+        let block_cache = new_block_cache(meta.len());
         let ans = Self {
             data: bytes,
             first_key,
             last_key,
             meta: meta.into(),
             meta_offset,
-            block_cache: new_block_cache(),
+            block_cache,
         };
         Ok(ans)
     }
@@ -1317,7 +1321,10 @@ mod test {
     fn shared_block_metadata_keeps_decoded_caches_owner_local() {
         let mut builder = SsTableBuilder::new(32, CompressionType::None, true);
         for i in 0..16 {
-            builder.add(Bytes::from(format!("key-{i:02}")), Bytes::from(format!("value-{i:02}")));
+            builder.add(
+                Bytes::from(format!("key-{i:02}")),
+                Bytes::from(format!("value-{i:02}")),
+            );
         }
         let parent = builder.build();
         assert!(parent.meta_len() > 1);

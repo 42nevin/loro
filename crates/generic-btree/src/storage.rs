@@ -131,7 +131,7 @@ impl<T> Clone for PageRef<T> {
 /// not mutate values through shared references. Only the tree's audited Cow
 /// mode uses this storage. Slot identities and the free-list order are stable.
 pub struct PagedArena<T: Clone> {
-    pages: im::Vector<PageRef<T>>,
+    pages: imbl::Vector<PageRef<T>>,
     slots: usize,
     len: usize,
     first_free: Option<u32>,
@@ -164,7 +164,7 @@ impl<T: Clone> PagedArena<T> {
 impl<T: Clone> ArenaStorage<T> for PagedArena<T> {
     fn new() -> Self {
         Self {
-            pages: im::Vector::new(),
+            pages: imbl::Vector::new(),
             slots: 0,
             len: 0,
             first_free: None,

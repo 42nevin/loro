@@ -261,7 +261,10 @@ fn seal<B: BTreeTrait, M: StorageMode<B>>(tree: &mut BTree<B, M>, leaf: ArenaInd
     tree.try_reduce_levels();
 }
 
-fn handle_lack_on_path_to_leaf<B: BTreeTrait, M: StorageMode<B>>(tree: &mut BTree<B, M>, leaf: ArenaIndex) {
+fn handle_lack_on_path_to_leaf<B: BTreeTrait, M: StorageMode<B>>(
+    tree: &mut BTree<B, M>,
+    leaf: ArenaIndex,
+) {
     let mut last_lack_count = 0;
     let mut lack_count;
     loop {

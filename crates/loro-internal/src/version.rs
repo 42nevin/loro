@@ -160,7 +160,14 @@ impl VersionRange {
 /// can be created from cloning and modifying other similar version vectors.
 #[repr(transparent)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ImVersionVector(im::HashMap<PeerID, Counter, rustc_hash::FxBuildHasher>);
+pub struct ImVersionVector(
+    imbl::GenericHashMap<
+        PeerID,
+        Counter,
+        rustc_hash::FxBuildHasher,
+        imbl::shared_ptr::DefaultSharedPtr,
+    >,
+);
 
 #[inline]
 fn normalize_vv_counter(counter: Counter) -> Counter {
@@ -197,7 +204,9 @@ impl ImVersionVector {
         self.0.is_empty()
     }
 
-    pub fn iter(&self) -> im::hashmap::Iter<'_, PeerID, Counter> {
+    pub fn iter(
+        &self,
+    ) -> imbl::hashmap::Iter<'_, PeerID, Counter, imbl::shared_ptr::DefaultSharedPtr> {
         self.0.iter()
     }
 
@@ -240,12 +249,9 @@ impl ImVersionVector {
                 continue;
             }
 
-            if let Some(my_counter) = self.0.get_mut(&client_id) {
-                *my_counter = normalize_vv_counter(*my_counter);
-                if *my_counter < counter {
-                    *my_counter = counter;
-                }
-            } else {
+            // `get_mut` would copy the path to the entry even when nothing changes, and every
+            // DAG node keeps one of these maps.
+            if self.0.get(&client_id).is_none_or(|my| *my < counter) {
                 self.0.insert(client_id, counter);
             }
         }
@@ -994,6 +1000,102 @@ impl VersionVector {
 /// Use minimal set of ids to represent the frontiers
 #[tracing::instrument(skip(dag))]
 pub fn shrink_frontiers(last_ids: &Frontiers, dag: &AppDag) -> Result<Frontiers, ID> {
+    try_shrink_frontiers(last_ids, dag).map_err(|err| match err {
+        loro_common::LoroError::FrontiersNotFound(id) => id,
+        err => panic!("{err}"),
+    })
+}
+
+pub(crate) fn try_shrink_frontiers(
+    last_ids: &Frontiers,
+    dag: &AppDag,
+) -> loro_common::LoroResult<Frontiers> {
+    // it only keep the ids of ops that are concurrent to each other
+
+    if last_ids.len() <= 1 {
+        return Ok(last_ids.clone());
+    }
+
+    let mut last_ids = {
+        let ids = filter_duplicated_peer_id(last_ids);
+        if last_ids.len() == 1 {
+            let mut frontiers = Frontiers::default();
+            frontiers.push(last_ids.as_single().unwrap());
+            return Ok(frontiers);
+        }
+
+        let mut last_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(lamport) = dag.try_get_lamport(&id)? else {
+                return Err(loro_common::LoroError::FrontiersNotFound(id));
+            };
+            last_ids.push(IdFull::new(id.peer, id.counter, lamport))
+        }
+
+        last_ids
+    };
+
+    // Visit each retained head's ancestry once and mark all candidate IDs
+    // encountered, instead of repeating the same walk for every candidate.
+    let mut remaining: FxHashMap<PeerID, Counter> =
+        last_ids.iter().map(|id| (id.peer, id.counter)).collect();
+    let mut frontiers = Vec::new();
+    last_ids.sort_by_key(|id| id.lamport);
+    let mut oldest_remaining = 0;
+    for id in last_ids.iter().rev() {
+        if remaining.remove(&id.peer).is_none() {
+            continue;
+        }
+        frontiers.push(id.id());
+        if remaining.is_empty() {
+            break;
+        }
+        dag.try_travel_ancestors(id.id(), &mut |node| {
+            // Preserve the old early exit when all remaining candidates are
+            // newer than the ancestry we are visiting. The cursor advances
+            // only once per candidate over the whole reduction.
+            while oldest_remaining < last_ids.len()
+                && !remaining.contains_key(&last_ids[oldest_remaining].peer)
+            {
+                oldest_remaining += 1;
+            }
+            if oldest_remaining == last_ids.len()
+                || node.lamport_last() < last_ids[oldest_remaining].lamport
+            {
+                return ControlFlow::Break(());
+            }
+            if let Some(&counter) = remaining.get(&node.peer) {
+                if node.contains_id(ID::new(node.peer, counter)) {
+                    remaining.remove(&node.peer);
+                }
+            }
+            if remaining.is_empty() {
+                return ControlFlow::Break(());
+            }
+            if let Some(vv) = node.vv.as_ref() {
+                // The version at the start of `node`, cached by an earlier
+                // query, answers for all of its ancestors (its own ops are
+                // `node.peer`'s, checked above), so resolve every remaining
+                // candidate against it instead of walking further down.
+                // Without this the walk runs to the oldest candidate's
+                // lamport: O(history) per import on a doc with many peers.
+                remaining.retain(|&peer, &mut counter| !vv.includes_id(ID::new(peer, counter)));
+                if remaining.is_empty() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(false)
+                }
+            } else {
+                ControlFlow::Continue(true)
+            }
+        })?;
+    }
+
+    Ok(frontiers.into())
+}
+
+#[cfg(test)]
+fn shrink_frontiers_reference(last_ids: &Frontiers, dag: &AppDag) -> Result<Frontiers, ID> {
     // it only keep the ids of ops that are concurrent to each other
 
     if last_ids.len() <= 1 {
@@ -1019,53 +1121,34 @@ pub fn shrink_frontiers(last_ids: &Frontiers, dag: &AppDag) -> Result<Frontiers,
         last_ids
     };
 
-    // Resolve all candidates during one walk per retained head.
-    let mut remaining: FxHashMap<PeerID, Counter> =
-        last_ids.iter().map(|id| (id.peer, id.counter)).collect();
     let mut frontiers = Vec::new();
-    last_ids.sort_by_key(|id| id.lamport);
-    let mut oldest_remaining = 0;
+    // Iterate from the greatest lamport to the smallest
+    last_ids.sort_by_key(|x| x.lamport);
     for id in last_ids.iter().rev() {
-        if remaining.remove(&id.peer).is_none() {
-            continue;
-        }
-        frontiers.push(id.id());
-        if remaining.is_empty() {
-            break;
-        }
-        dag.travel_ancestors(id.id(), &mut |node| {
-            while oldest_remaining < last_ids.len()
-                && !remaining.contains_key(&last_ids[oldest_remaining].peer)
-            {
-                oldest_remaining += 1;
-            }
-            if oldest_remaining == last_ids.len()
-                || node.lamport_last() < last_ids[oldest_remaining].lamport
-            {
-                return ControlFlow::Break(());
-            }
-            if let Some(&counter) = remaining.get(&node.peer) {
-                if node.contains_id(ID::new(node.peer, counter)) {
-                    remaining.remove(&node.peer);
-                }
-            }
-            if remaining.is_empty() {
-                return ControlFlow::Break(());
-            }
-            if let Some(vv) = node.vv.as_ref() {
-                // This cache describes the node's start. Its own operations
-                // were checked above; the vector resolves all older candidates.
-                // Do not descend this path, but preserve other queued branches.
-                remaining.retain(|&peer, &mut counter| !vv.includes_id(ID::new(peer, counter)));
-                if remaining.is_empty() {
+        let mut should_insert = true;
+        let mut len = 0;
+        // travel backward because they have more similar lamport
+        for f_id in frontiers.iter().rev() {
+            dag.try_travel_ancestors(*f_id, &mut |x| {
+                len += 1;
+                if x.contains_id(id.id()) {
+                    should_insert = false;
+                    ControlFlow::Break(())
+                } else if x.lamport_last() < id.lamport {
+                    // Already travel to a node with smaller lamport, no need to continue, we are sure two ops are concurrent now
                     ControlFlow::Break(())
                 } else {
-                    ControlFlow::Continue(false)
+                    // The reference deliberately ignores cached version
+                    // vectors so it stays independent of that shortcut.
+                    ControlFlow::Continue(true)
                 }
-            } else {
-                ControlFlow::Continue(true)
-            }
-        });
+            })
+            .unwrap();
+        }
+
+        if should_insert {
+            frontiers.push(id.id());
+        }
     }
 
     Ok(frontiers.into())
@@ -1154,6 +1237,108 @@ pub fn are_frontiers_eq(a: &[ID], b: &[ID]) -> bool {
 mod tests {
     #![allow(clippy::neg_cmp_op_on_partial_ord)]
     use super::*;
+    /// Spec D6/D7 and L5: remove ancestors, retain every concurrent maximum,
+    /// and keep the maintained current frontier equivalent to the history.
+    #[test]
+    fn frontier_contract_with_tied_heads_and_same_peer_prefixes() {
+        use crate::{loro::ExportMode, LoroDoc};
+        let a = LoroDoc::new_auto_commit();
+        a.set_peer_id(1).unwrap();
+        a.get_text("t").insert_unicode(0, "abc").unwrap();
+        a.commit_then_renew();
+        let historical = a.oplog_vv();
+        let b = a.fork();
+        b.set_peer_id(2).unwrap();
+        a.get_text("t").insert_unicode(3, "de").unwrap();
+        a.commit_then_renew();
+        b.get_text("t").insert_unicode(3, "fg").unwrap();
+        b.commit_then_renew();
+        a.import(&b.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+        let cold = LoroDoc::new_auto_commit();
+        cold.import(&a.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        for doc in [&a, &cold] {
+            let oplog = doc.oplog().lock();
+            let dag = &oplog.dag;
+            // Include an interior op, redundant same-peer candidates, and
+            // equal-lamport concurrent tips. Expected heads are explicit,
+            // rather than another implementation of the shrink algorithm.
+            let candidates: Frontiers = vec![
+                ID::new(1, 0),
+                ID::new(1, 2),
+                ID::new(1, 4),
+                ID::new(2, 0),
+                ID::new(2, 1),
+            ]
+            .into();
+            let expected: Frontiers = vec![ID::new(1, 4), ID::new(2, 1)].into();
+            assert_eq!(shrink_frontiers(&candidates, dag).unwrap(), expected);
+            assert_eq!(dag.try_vv_to_frontiers(dag.vv()).unwrap(), expected);
+            assert_eq!(dag.frontiers_to_vv(&expected).unwrap(), *dag.vv());
+            assert_eq!(
+                dag.try_vv_to_frontiers(&historical).unwrap(),
+                Frontiers::from(ID::new(1, 2))
+            );
+            assert!(dag
+                .try_vv_to_frontiers(&VersionVector::default())
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn frontier_walk_matches_reference_on_branched_history() {
+        use crate::{loro::ExportMode, LoroDoc};
+        let docs: Vec<_> = (1..=5)
+            .map(|peer| {
+                let doc = LoroDoc::new_auto_commit();
+                doc.set_peer_id(peer).unwrap();
+                doc
+            })
+            .collect();
+        let merged = LoroDoc::new_auto_commit();
+        for step in 0..80 {
+            let i = step % docs.len();
+            docs[i].get_text("text").insert_unicode(0, "abc").unwrap();
+            docs[i].commit_then_renew();
+            let update = docs[i].export(ExportMode::all_updates()).unwrap();
+            merged.import(&update).unwrap();
+            if step % 3 != 0 {
+                docs[(i + 1) % docs.len()].import(&update).unwrap();
+            }
+        }
+        let cold = LoroDoc::new_auto_commit();
+        cold.import(&merged.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        let oplog = cold.oplog().lock();
+        let dag = &oplog.dag;
+        let mut random = 42u64;
+        let peers: Vec<_> = dag.vv().iter().map(|(&p, &c)| (p, c)).collect();
+        for _ in 0..1000 {
+            // Warm one node's cached version vector per round, so the walk
+            // runs against cold, partially warm and mostly warm caches.
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let (peer, count) = peers[(random >> 33) as usize % peers.len()];
+            let id = ID::new(peer, (random % count as u64) as Counter);
+            let node = crate::dag::Dag::get(dag, id).unwrap();
+            dag.ensure_vv_for(&node);
+            let mut ids = Frontiers::default();
+            for (&peer, &count) in dag.vv().iter() {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if random % 4 != 0 {
+                    ids.push(ID::new(peer, (random % count as u64) as i32));
+                }
+            }
+            assert_eq!(
+                shrink_frontiers(&ids, dag),
+                shrink_frontiers_reference(&ids, dag)
+            );
+        }
+        let invalid: Frontiers = vec![ID::new(1, 0), ID::new(999, 0)].into();
+        assert_eq!(shrink_frontiers(&invalid, dag), Err(ID::new(999, 0)));
+    }
+
     mod cmp {
         use super::*;
         #[test]
@@ -1229,5 +1414,48 @@ mod tests {
         // Convert back to VersionVector and compare
         let decoded_vv = VersionVector::from_im_vv(&decoded_im_vv);
         assert_eq!(vv, decoded_vv);
+    }
+}
+
+#[cfg(test)]
+mod im_version_vector_merge_tests {
+    use super::*;
+
+    fn many_peers() -> ImVersionVector {
+        let mut vv = ImVersionVector::new();
+        for peer in 0..64 {
+            vv.insert(peer, 10);
+        }
+        vv
+    }
+
+    #[test]
+    fn merging_a_covered_vv_keeps_the_map_shared() {
+        let original = many_peers();
+        let mut merged = original.clone();
+
+        merged.extend_to_include_vv(original.iter());
+
+        assert!(merged.0.ptr_eq(&original.0));
+    }
+
+    #[test]
+    fn merging_raises_lower_counters_only() {
+        let mut vv = ImVersionVector::new();
+        vv.insert(1, 5);
+        vv.insert(2, 5);
+        vv.insert(3, -1);
+        let mut other = ImVersionVector::new();
+        other.insert(1, 3);
+        other.insert(2, 8);
+        other.insert(3, 2);
+        other.insert(4, 1);
+        other.insert(5, 0);
+
+        vv.extend_to_include_vv(other.iter());
+
+        let mut merged: Vec<_> = vv.iter().map(|(&p, &c)| (p, c)).collect();
+        merged.sort();
+        assert_eq!(merged, vec![(1, 5), (2, 8), (3, 2), (4, 1)]);
     }
 }

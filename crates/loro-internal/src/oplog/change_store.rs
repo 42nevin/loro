@@ -15,7 +15,6 @@ use crate::{
 };
 use block_encode::decode_block_range;
 use bytes::Bytes;
-use itertools::Itertools;
 use loro_common::{
     ContainerID, Counter, HasCounterSpan, HasId, HasIdSpan, HasLamportSpan, IdLp, IdSpan, Lamport,
     LoroError, LoroResult, PeerID, ID,
@@ -34,6 +33,7 @@ use std::{
 };
 use tracing::{info_span, warn};
 mod block_encode;
+pub(crate) use block_encode::encode_block as encode_change_block;
 mod block_meta_encode;
 pub(super) mod iter;
 
@@ -158,15 +158,17 @@ struct ChangeStoreInner {
     /// The last version of the shallow history.
     start_frontiers: Frontiers,
     /// It's more like a parsed cache for binary_kv.
-    mem_parsed_kv: im::OrdMap<ID, BlockRef>,
+    mem_parsed_kv: imbl::OrdMap<ID, BlockRef>,
     /// Set by [`ChangeStore::retire`]: the op log replaced this store, so loading from it
     /// must not register anything in the arena any more.
     retired: bool,
+    /// Conservative until a full history walk: headers do not validate block bodies.
+    may_have_unparsed_bodies: bool,
 }
 
 #[derive(Debug)]
 pub(crate) struct ChangeStoreRollback {
-    old_vv: VersionVector,
+    old_vv: Arc<VersionVector>,
     /// Pre-scope blocks that an import appended to, keyed by block id. `None` means the
     /// block was flushed, so its KV copy is the pre-scope version.
     blocks_before_mutation: BTreeMap<ID, Option<BlockShape>>,
@@ -191,7 +193,7 @@ struct BlockShape {
 }
 
 impl ChangeStoreRollback {
-    pub(crate) fn new(old_vv: VersionVector) -> Self {
+    pub(crate) fn new(old_vv: Arc<VersionVector>) -> Self {
         Self {
             old_vv,
             blocks_before_mutation: BTreeMap::new(),
@@ -306,14 +308,93 @@ pub const START_FRONTIERS_KEY: &[u8] = b"sf";
 pub const VV_KEY: &[u8] = b"vv";
 pub const FRONTIERS_KEY: &[u8] = b"fr";
 
+/// DAG nodes read from a change block without writing the store.
+///
+/// Debug checks use this so a truncated snapshot does not panic, cache a block, or record a
+/// parse failure ahead of the fallible read that reports the error.
+#[cfg(debug_assertions)]
+pub(crate) enum DebugHeaderNodes {
+    Found(Vec<AppDagNode>),
+    /// No loaded or stored block holds this id.
+    Missing,
+    /// The bytes are truncated or corrupt, or a lock could not be taken.
+    Unreadable,
+}
+
+#[cfg(debug_assertions)]
+fn debug_dag_nodes_from_changes(changes: &[Change]) -> Vec<AppDagNode> {
+    let mut dag_nodes = Vec::new();
+    for change in changes {
+        let new_node = AppDagNodeInner {
+            peer: change.id.peer,
+            cnt: change.id.counter,
+            lamport: change.lamport,
+            deps: change.deps.clone(),
+            vv: None,
+            has_succ: false,
+            len: change.atom_len(),
+        }
+        .into();
+        dag_nodes.push_rle_element(new_node);
+    }
+    dag_nodes
+}
+
+#[cfg(debug_assertions)]
+fn debug_dag_nodes_from_header(header: &ChangesBlockHeader) -> Result<Vec<AppDagNode>, ()> {
+    let mut dag_nodes = Vec::new();
+    for i in 0..header.n_changes {
+        let (Some(&start), Some(&end)) = (header.counters.get(i), header.counters.get(i + 1))
+        else {
+            return Err(());
+        };
+        let Some(len) = end.checked_sub(start).filter(|len| *len >= 0) else {
+            return Err(());
+        };
+        let (Some(&lamport), Some(deps)) = (header.lamports.get(i), header.deps_groups.get(i))
+        else {
+            return Err(());
+        };
+        let new_node = AppDagNodeInner {
+            peer: header.peer,
+            cnt: start,
+            lamport,
+            deps: deps.clone(),
+            vv: None,
+            has_succ: false,
+            len: len as usize,
+        }
+        .into();
+        dag_nodes.push_rle_element(new_node);
+    }
+    Ok(dag_nodes)
+}
+
+#[cfg(debug_assertions)]
+fn debug_dag_nodes_of_block(block: &ChangesBlock) -> DebugHeaderNodes {
+    match &block.content {
+        ChangesBlockContent::Changes(changes) | ChangesBlockContent::Both(changes, _) => {
+            DebugHeaderNodes::Found(debug_dag_nodes_from_changes(changes))
+        }
+        ChangesBlockContent::Bytes(bytes) => match decode_header(&bytes.bytes) {
+            Ok(header) => match debug_dag_nodes_from_header(&header) {
+                Ok(nodes) => DebugHeaderNodes::Found(nodes),
+                Err(()) => DebugHeaderNodes::Unreadable,
+            },
+            Err(_) => DebugHeaderNodes::Unreadable,
+        },
+    }
+}
+
 impl ChangeStore {
     pub fn new_mem(a: &SharedArena, merge_interval: Arc<AtomicI64>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ChangeStoreInner {
                 start_vv: ImVersionVector::new(),
                 start_frontiers: Frontiers::default(),
-                mem_parsed_kv: im::OrdMap::new(),
+                mem_parsed_kv: imbl::OrdMap::new(),
                 retired: false,
+                may_have_unparsed_bodies: false,
             })),
             arena: a.clone(),
             external_vv: Arc::new(Mutex::new(VersionVector::new())),
@@ -351,12 +432,9 @@ impl ChangeStore {
             // PERF: this can be optimized by reusing the current encoded blocks
             // In the current method, it needs to parse and re-encode the blocks
             for c in self.iter_changes(span) {
-                let start = ((start_vv.get(&c.id.peer).copied().unwrap_or(0) - c.id.counter).max(0)
-                    as usize)
-                    .min(c.atom_len());
-                let end = ((latest_vv.get(&c.id.peer).copied().unwrap_or(0) - c.id.counter).max(0)
-                    as usize)
-                    .min(c.atom_len());
+                // From `span`, not `start_vv`: a caller's counter can be negative.
+                let start = ((span.counter.start - c.id.counter).max(0) as usize).min(c.atom_len());
+                let end = ((span.counter.end - c.id.counter).max(0) as usize).min(c.atom_len());
 
                 if start == end {
                     continue;
@@ -414,7 +492,10 @@ impl ChangeStore {
             for span in layer {
                 // PERF: this can be optimized by reusing the current encoded blocks
                 // In the current method, it needs to parse and re-encode the blocks
-                for c in self.iter_changes(span) {
+                let Ok(changes) = self.try_iter_changes(span) else {
+                    return;
+                };
+                for c in changes {
                     let start =
                         ((span.counter.start - c.id.counter).max(0) as usize).min(c.atom_len());
                     let end = ((span.counter.end - c.id.counter).max(0) as usize).min(c.atom_len());
@@ -450,37 +531,164 @@ impl ChangeStore {
         self.external_kv.lock().export_all()
     }
 
-    /// Decode the changes of a snapshot imported into a non-empty doc.
-    ///
-    /// Changes this doc already has are kept, because
-    /// `OpLog::check_and_trim_known_part_of_changes` compares them with the local
-    /// history before trimming them. When nothing is new, return no changes and
-    /// skip the clones.
-    pub(crate) fn decode_snapshot_for_updates(
-        bytes: Bytes,
-        arena: &SharedArena,
-        self_vv: &VersionVector,
-    ) -> Result<Vec<Change>, LoroError> {
-        let change_store = ChangeStore::new_mem(arena, Arc::new(AtomicI64::new(0)));
-        let _ = change_store.import_all(bytes)?;
-        let mut has_new = false;
-        change_store.visit_all_changes(&mut |c| {
-            has_new |= c.ctr_end() > self_vv.get(&c.id.peer).copied().unwrap_or(0);
-        });
-        let mut changes = Vec::new();
-        if has_new {
-            change_store.visit_all_changes(&mut |c| changes.push(c.clone()));
+    /// Read a cold block for comparison without caching parsed ops in the arena.
+    /// Cached parsed history keeps using the ordinary, already cheap path.
+    pub(crate) fn unparsed_block_bytes(&self, id: ID) -> Option<Bytes> {
+        let external = self.external_kv.lock();
+        let inner = self.inner.lock();
+        if inner.retired {
+            return None;
         }
-
-        Ok(changes)
+        if let Some((_, block)) = inner.mem_parsed_kv.range(..=id).next_back() {
+            if block.peer == id.peer && block.counter_range.1 > id.counter {
+                return match &block.content {
+                    ChangesBlockContent::Bytes(b) => Some(b.bytes.clone()),
+                    _ => None,
+                };
+            }
+        }
+        let (key, bytes) = external
+            .scan(Bound::Unbounded, Bound::Included(&id.to_bytes()))
+            .rfind(|(key, _)| key.len() == 12)?;
+        if ID::from_bytes(&key).peer != id.peer
+            || decode_block_range(&bytes).ok()?.0 .1 <= id.counter
+        {
+            return None;
+        }
+        Some(bytes)
     }
 
-    /// Decode an update block. Changes the doc already has are kept; see
-    /// [`Self::decode_snapshot_for_updates`].
+    pub(crate) fn encoded_block_counter_range(bytes: &[u8]) -> LoroResult<(Counter, Counter)> {
+        Ok(decode_block_range(bytes)?.0)
+    }
+
+    pub(crate) fn check_text_insert_block(
+        &self,
+        bytes: &[u8],
+        mut on_insert: impl FnMut(Counter, &ContainerID, u32, &str, u32, &Frontiers) -> LoroResult<()>,
+    ) -> LoroResult<bool> {
+        // This reader has stricter eligibility checks than decode_block. Only
+        // the normal parser may declare local history unparsable. Delay a content
+        // mismatch until the entire block is eligible, otherwise fall back too.
+        let mut comparison = Ok(());
+        let result =
+            block_encode::visit_text_insert_block(bytes, |counter, cid, pos, text, len, deps| {
+                if comparison.is_ok() {
+                    comparison = on_insert(counter, cid, pos, text, len, deps);
+                }
+                Ok(())
+            });
+        match result {
+            Ok(true) => comparison.map(|()| true),
+            Ok(false) | Err(_) => Ok(false),
+        }
+    }
+
+    /// Byte-identical, fully known blocks need neither decoding nor comparison.
+    /// An unflushed cached block shadows its older KV copy; never compare against
+    /// that stale copy. Different encodings fall back to semantic comparison.
+    pub(crate) fn contains_encoded_block(&self, id: ID, bytes: &[u8]) -> bool {
+        let external = self.external_kv.lock();
+        let inner = self.inner.lock();
+        if let Some(block) = inner.mem_parsed_kv.get(&id) {
+            return match &block.content {
+                ChangesBlockContent::Bytes(b) | ChangesBlockContent::Both(_, b) => {
+                    b.bytes.as_ref() == bytes
+                }
+                ChangesBlockContent::Changes(_) => false,
+            };
+        }
+        external
+            .get(&id.to_bytes())
+            .is_some_and(|b| b.as_ref() == bytes)
+    }
+
+    /// Decode only unmatched snapshot blocks in a temporary arena. Known content
+    /// never gets copied into the document's arena; move only the checked suffix.
+    pub(crate) fn decode_snapshot_for_updates(
+        bytes: Bytes,
+        oplog: &crate::OpLog,
+        values: super::ImportedValues,
+    ) -> Result<Vec<Change>, LoroError> {
+        let arena = SharedArena::new();
+        let store = ChangeStore::new_mem(&arena, Arc::new(AtomicI64::new(0)));
+        let _ = store.import_all(bytes)?;
+        let external = store.external_kv.lock();
+        let mut inner = store.inner.lock();
+        let mut changes = Vec::new();
+        for (key, bytes) in external.scan(Bound::Unbounded, Bound::Unbounded) {
+            if key.len() != 12 {
+                continue;
+            }
+            let id = ID::from_bytes(&key);
+            if oplog.change_store.contains_encoded_block(id, &bytes) {
+                continue;
+            }
+            // import_all parsed the frontier blocks. Take their changes instead
+            // of parsing them again or cloning changes that will be dropped.
+            if let Some(block) = inner.mem_parsed_kv.remove(&id) {
+                let block = Arc::try_unwrap(block.0).expect("temporary store owns its blocks");
+                match block.content {
+                    ChangesBlockContent::Changes(c) | ChangesBlockContent::Both(c, _) => {
+                        changes
+                            .extend(Arc::try_unwrap(c).expect("temporary store owns its changes"));
+                    }
+                    ChangesBlockContent::Bytes(b) => changes.extend(b.parse(&arena)?.0),
+                }
+            } else {
+                changes.extend(Self::decode_block_bytes(bytes, &arena)?);
+            }
+        }
+        drop(inner);
+        drop(external);
+        changes.sort_unstable_by_key(|c| c.lamport);
+        let changes = oplog.check_and_trim_known_part_in_arena(changes, values, &arena)?;
+        Ok(changes
+            .into_iter()
+            .map(|mut change| {
+                let mut ops = RleVec::new();
+                for op in change.ops.iter() {
+                    for remote in super::local_op_to_remote(&arena, op) {
+                        ops.push(oplog.arena.convert_single_op(
+                            &remote.container,
+                            change.id.peer,
+                            remote.counter,
+                            change.lamport + (remote.counter - change.id.counter) as Lamport,
+                            remote.content,
+                        ));
+                    }
+                }
+                change.ops = ops;
+                register_container_and_parent_link(&oplog.arena, &change);
+                change
+            })
+            .collect())
+    }
+
     pub(crate) fn decode_block_bytes(bytes: Bytes, arena: &SharedArena) -> LoroResult<Vec<Change>> {
         ChangesBlockBytes::new(bytes)
             .parse(arena)
             .map(|(changes, _)| changes)
+    }
+
+    /// Reuse the header on fallback so a new block is decoded only once.
+    pub(crate) fn decode_update_block(
+        &self,
+        bytes: Bytes,
+        vv: &VersionVector,
+    ) -> LoroResult<Vec<Change>> {
+        let mut block = ChangesBlockBytes::new(bytes);
+        block.ensure_header()?;
+        let header = block.header.as_ref().unwrap();
+        let id = ID::new(header.peer, header.counter);
+        if header.counters.last().copied().unwrap_or(0)
+            <= vv.get(&header.peer).copied().unwrap_or(0)
+            && self.contains_encoded_block(id, &block.bytes)
+        {
+            Ok(Vec::new())
+        } else {
+            block.parse(&self.arena).map(|(changes, _)| changes)
+        }
     }
 
     /// Rolls back the store and the arena (to `arena`, the checkpoint taken when the import
@@ -610,10 +818,12 @@ impl ChangeStore {
                 _ => None,
             })
             .collect();
+        let dropped_body = !changed.is_empty();
         for (id, bytes) in changed {
             let block = inner.mem_parsed_kv.get_mut(&id).expect("selected block");
             Arc::make_mut(block).content = ChangesBlockContent::Bytes(bytes);
         }
+        inner.may_have_unparsed_bodies |= dropped_body;
         self.arena.rollback(arena);
     }
 
@@ -638,6 +848,71 @@ impl ChangeStore {
         Some(block.content.iter_dag_nodes())
     }
 
+    /// Nodes for `id` from a cached block or the KV bytes. Does not insert blocks, parse
+    /// bodies, or record parse failures. A lock that cannot be taken is [`DebugHeaderNodes::Unreadable`].
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_read_dag_nodes(&self, id: ID) -> DebugHeaderNodes {
+        let cached = {
+            let Some(inner) = self.inner.try_lock() else {
+                return DebugHeaderNodes::Unreadable;
+            };
+            if inner.retired {
+                return DebugHeaderNodes::Missing;
+            }
+            inner
+                .mem_parsed_kv
+                .range(..=id)
+                .next_back()
+                .filter(|(_, block)| {
+                    block.peer == id.peer
+                        && block.counter_range.0 <= id.counter
+                        && id.counter < block.counter_range.1
+                })
+                .map(|(_, block)| block.clone())
+        };
+        if let Some(block) = cached {
+            return debug_dag_nodes_of_block(&block);
+        }
+
+        let Some(kv) = self.external_kv.try_lock() else {
+            return DebugHeaderNodes::Unreadable;
+        };
+        let id_bytes = id.to_bytes();
+        let Some((key, bytes)) = kv
+            .scan(Bound::Unbounded, Bound::Included(id_bytes.as_slice()))
+            .rfind(|(key, _)| key.len() == 12)
+        else {
+            return DebugHeaderNodes::Missing;
+        };
+        let block_id = ID::from_bytes(&key);
+        if block_id.peer != id.peer {
+            return DebugHeaderNodes::Missing;
+        }
+        let header = match decode_header(&bytes) {
+            Ok(header) => header,
+            Err(_) => return DebugHeaderNodes::Unreadable,
+        };
+        if header.peer != block_id.peer {
+            return DebugHeaderNodes::Unreadable;
+        }
+        let Some(&end) = header.counters.last() else {
+            return DebugHeaderNodes::Unreadable;
+        };
+        if id.counter < header.counter || id.counter >= end {
+            return DebugHeaderNodes::Missing;
+        }
+        match debug_dag_nodes_from_header(&header) {
+            Ok(nodes) => DebugHeaderNodes::Found(nodes),
+            Err(()) => DebugHeaderNodes::Unreadable,
+        }
+    }
+
+    /// Whether diff calculation may still encounter an unvalidated snapshot body.
+    /// Loading all DAG headers cannot clear this; only a successful full body walk can.
+    pub(crate) fn may_have_unparsed_bodies(&self) -> bool {
+        self.inner.lock().may_have_unparsed_bodies
+    }
+
     pub fn visit_all_changes(&self, f: &mut dyn FnMut(&Change)) {
         self.ensure_block_loaded_in_range(Bound::Unbounded, Bound::Unbounded);
         let mut inner = self.inner.lock();
@@ -652,6 +927,9 @@ impl ChangeStore {
             for c in block.content.try_changes().unwrap() {
                 f(c);
             }
+        }
+        if self.corrupt_block_error().is_ok() {
+            inner.may_have_unparsed_bodies = false;
         }
     }
 
@@ -775,86 +1053,90 @@ impl ChangeStore {
     }
 
     pub(crate) fn iter_blocks(&self, id_span: IdSpan) -> Vec<(BlockRef, usize, usize)> {
-        if id_span.counter.start == id_span.counter.end {
-            return vec![];
-        }
+        self.iter_blocks_inner(id_span, false).unwrap()
+    }
 
-        assert!(id_span.counter.start < id_span.counter.end);
-        self.ensure_block_loaded_in_range(
-            Bound::Included(id_span.id_start()),
-            Bound::Excluded(id_span.id_end()),
-        );
-        let mut inner = self.inner.lock();
-        let next_back = inner.mem_parsed_kv.range(..=id_span.id_start()).next_back();
-        match next_back {
-            None => {
-                return vec![];
-            }
-            Some(next_back) => {
-                if next_back.0.peer != id_span.peer {
-                    return vec![];
-                }
-            }
+    fn try_iter_blocks(&self, id_span: IdSpan) -> LoroResult<Vec<(BlockRef, usize, usize)>> {
+        self.iter_blocks_inner(id_span, true)
+    }
+
+    fn iter_blocks_inner(
+        &self,
+        id_span: IdSpan,
+        fail_on_corrupt: bool,
+    ) -> LoroResult<Vec<(BlockRef, usize, usize)>> {
+        if id_span.counter.start == id_span.counter.end {
+            return Ok(vec![]);
         }
-        let start_counter = next_back.map(|(id, _)| id.counter).unwrap_or(0);
+        assert!(id_span.counter.start < id_span.counter.end);
+        if fail_on_corrupt {
+            self.try_ensure_block_loaded_in_range(
+                Bound::Included(id_span.id_start()),
+                Bound::Excluded(id_span.id_end()),
+            )?;
+        } else {
+            self.ensure_block_loaded_in_range(
+                Bound::Included(id_span.id_start()),
+                Bound::Excluded(id_span.id_end()),
+            );
+        }
+        let mut inner = self.inner.lock();
+        let start_counter = inner
+            .mem_parsed_kv
+            .range(..=id_span.id_start())
+            .next_back()
+            .filter(|(id, _)| id.peer == id_span.peer)
+            .map_or(id_span.counter.start, |(id, _)| id.counter);
+        let mut blocks = Vec::new();
         let keys: Vec<_> = inner
             .mem_parsed_kv
             .range(ID::new(id_span.peer, start_counter)..ID::new(id_span.peer, id_span.counter.end))
             .map(|(id, _)| *id)
             .collect();
-        let ans = keys
-            .into_iter()
-            .filter_map(|_id| {
-                let block = inner.mem_parsed_kv.get_mut(&_id).expect("selected block");
-                if block.counter_range.1 < id_span.counter.start {
-                    return None;
+        for block_id in keys {
+            let block = inner
+                .mem_parsed_kv
+                .get_mut(&block_id)
+                .expect("selected block");
+            if block.counter_range.1 < id_span.counter.start {
+                continue;
+            }
+            if let Err(err) = block.ensure_changes(&self.arena) {
+                warn!(?block_id, ?err, "failed to parse change block");
+                self.parse_failures.record(block_id, &err);
+                if fail_on_corrupt {
+                    return Err(self.corrupt_block_error().unwrap_err());
                 }
-
-                if let Err(err) = block.ensure_changes(&self.arena) {
-                    warn!(block_id = ?_id, ?err, "failed to parse change block");
-                    self.parse_failures.record(_id, &err);
-                    return None;
-                }
-                let changes = block.content.try_changes().unwrap();
-                let start;
-                let end;
-                if id_span.counter.start <= block.counter_range.0
-                    && id_span.counter.end >= block.counter_range.1
-                {
-                    start = 0;
-                    end = changes.len();
-                } else {
-                    start = block
-                        .get_change_index_by_counter(id_span.counter.start)
-                        .unwrap_or_else(|x| x);
-
-                    match block.get_change_index_by_counter(id_span.counter.end - 1) {
-                        Ok(e) => {
-                            end = e + 1;
-                        }
-                        Err(0) => return None,
-                        Err(e) => {
-                            end = e;
-                        }
-                    }
-                }
-                if start == end {
-                    return None;
-                }
-
-                Some((block.clone(), start, end))
-            })
-            // TODO: PERF avoid alloc
-            .collect_vec();
-
-        ans
+                continue;
+            }
+            let changes = block.content.try_changes().unwrap();
+            let (start, end) = if id_span.counter.start <= block.counter_range.0
+                && id_span.counter.end >= block.counter_range.1
+            {
+                (0, changes.len())
+            } else {
+                let start = block
+                    .get_change_index_by_counter(id_span.counter.start)
+                    .unwrap_or_else(|x| x);
+                let end = match block.get_change_index_by_counter(id_span.counter.end - 1) {
+                    Ok(end) => end + 1,
+                    Err(0) => continue,
+                    Err(end) => end,
+                };
+                (start, end)
+            };
+            if start != end {
+                blocks.push((block.clone(), start, end));
+            }
+        }
+        Ok(blocks)
     }
 
     pub fn iter_changes(&self, id_span: IdSpan) -> impl Iterator<Item = BlockChangeRef> + '_ {
         let v = self.iter_blocks(id_span);
         #[cfg(debug_assertions)]
         {
-            if !v.is_empty() {
+            if !v.is_empty() && self.corrupt_block_error().is_ok() {
                 assert_eq!(v[0].0.peer, id_span.peer);
                 assert_eq!(v.last().unwrap().0.peer, id_span.peer);
                 {
@@ -879,6 +1161,21 @@ impl ChangeStore {
                 block: block.clone(),
             })
         })
+    }
+
+    /// Parse the range before handing any changes to a consumer: a missing middle
+    /// block must not become a counter gap in an export's scratch store.
+    pub(crate) fn try_iter_changes(
+        &self,
+        id_span: IdSpan,
+    ) -> LoroResult<impl Iterator<Item = BlockChangeRef>> {
+        let blocks = self.try_iter_blocks(id_span)?;
+        Ok(blocks.into_iter().flat_map(|(block, start, end)| {
+            (start..end).map(move |change_index| BlockChangeRef {
+                change_index,
+                block: block.clone(),
+            })
+        }))
     }
 
     #[allow(dead_code)]
@@ -987,8 +1284,9 @@ impl ChangeStore {
             inner: Arc::new(Mutex::new(ChangeStoreInner {
                 start_vv: inner.start_vv.clone(),
                 start_frontiers: inner.start_frontiers.clone(),
-                mem_parsed_kv: im::OrdMap::new(),
+                mem_parsed_kv: imbl::OrdMap::new(),
                 retired: false,
+                may_have_unparsed_bodies: !vv.is_empty(),
             })),
             arena,
             external_vv: Arc::new(Mutex::new(self.external_vv.lock().clone())),
@@ -1027,13 +1325,13 @@ impl ChangeStore {
 
             // PERF: this can be optimized by reusing the current encoded blocks
             // In the current method, it needs to parse and re-encode the blocks
-            for c in self.iter_changes(span) {
-                let start = ((start_vv.get(&c.id.peer).copied().unwrap_or(0) - c.id.counter).max(0)
-                    as usize)
-                    .min(c.atom_len());
-                let end = ((latest_vv.get(&c.id.peer).copied().unwrap_or(0) - c.id.counter).max(0)
-                    as usize)
-                    .min(c.atom_len());
+            let Ok(changes) = self.try_iter_changes(span) else {
+                return;
+            };
+            for c in changes {
+                // From `span`, not `start_vv`: a caller's counter can be negative.
+                let start = ((span.counter.start - c.id.counter).max(0) as usize).min(c.atom_len());
+                let end = ((span.counter.end - c.id.counter).max(0) as usize).min(c.atom_len());
 
                 assert_ne!(start, end);
                 let ch = c.slice(start, end);
@@ -1050,7 +1348,7 @@ impl ChangeStore {
         start_vv: &ImVersionVector,
         frontiers: &Frontiers,
         vv: &VersionVector,
-    ) -> Bytes {
+    ) -> LoroResult<Bytes> {
         let new_store = ChangeStore::new_mem(&self.arena, self.merge_interval.clone());
         for mut span in vv.sub_iter_im(start_vv) {
             let counter_lower_bound = start_vv.get(&span.peer).copied().unwrap_or(0);
@@ -1062,7 +1360,7 @@ impl ChangeStore {
 
             // PERF: this can be optimized by reusing the current encoded blocks
             // In the current method, it needs to parse and re-encode the blocks
-            for c in self.iter_changes(span) {
+            for c in self.try_iter_changes(span)? {
                 let start = ((start_vv.get(&c.id.peer).copied().unwrap_or(0) - c.id.counter).max(0)
                     as usize)
                     .min(c.atom_len());
@@ -1076,7 +1374,7 @@ impl ChangeStore {
             }
         }
 
-        new_store.encode_all(vv, frontiers)
+        Ok(new_store.encode_all(vv, frontiers))
     }
 }
 
@@ -1141,6 +1439,7 @@ mod mut_external_kv {
                 }
             }
 
+            self.inner.lock().may_have_unparsed_bodies = !vv.is_empty();
             *self.external_vv.lock() = vv.clone();
             let frontiers_bytes = self
                 .external_kv
@@ -1349,7 +1648,8 @@ mod mut_inner_kv {
         pub fn get_change(&self, id: ID) -> Option<BlockChangeRef> {
             let block = self.get_parsed_block(id)?;
             Some(BlockChangeRef {
-                change_index: block.get_change_index_by_counter(id.counter).unwrap(),
+                // A caller's id can be below the block that was found for it.
+                change_index: block.get_change_index_by_counter(id.counter).ok()?,
                 block: block.clone(),
             })
         }
@@ -1808,6 +2108,23 @@ mod mut_inner_kv {
         /// This is fast because we don't actually parse the content.
         // TODO: PERF: This method feels slow.
         pub(super) fn ensure_block_loaded_in_range(&self, start: Bound<ID>, end: Bound<ID>) {
+            let _ = self.load_blocks_in_range(start, end, false);
+        }
+
+        pub(super) fn try_ensure_block_loaded_in_range(
+            &self,
+            start: Bound<ID>,
+            end: Bound<ID>,
+        ) -> LoroResult<()> {
+            self.load_blocks_in_range(start, end, true)
+        }
+
+        fn load_blocks_in_range(
+            &self,
+            start: Bound<ID>,
+            end: Bound<ID>,
+            stop_on_error: bool,
+        ) -> LoroResult<()> {
             let mut whether_need_scan_backward = match start {
                 Bound::Included(id) => Some(id),
                 Bound::Excluded(id) => Some(id.inc(1)),
@@ -1842,6 +2159,9 @@ mod mut_inner_kv {
                         Err(err) => {
                             warn!(?id, ?err, "failed to decode external change block");
                             self.parse_failures.record(id, &err);
+                            if stop_on_error {
+                                return Err(self.corrupt_block_error().unwrap_err());
+                            }
                             continue;
                         }
                     };
@@ -1850,24 +2170,33 @@ mod mut_inner_kv {
             }
 
             if let Some(start_id) = whether_need_scan_backward {
-                self.ensure_id_lte(start_id);
+                if stop_on_error {
+                    self.try_ensure_id_lte(start_id)?;
+                } else {
+                    self.ensure_id_lte(start_id);
+                }
             }
+            Ok(())
         }
 
         pub(super) fn ensure_id_lte(&self, id: ID) {
+            let _ = self.try_ensure_id_lte(id);
+        }
+
+        pub(super) fn try_ensure_id_lte(&self, id: ID) -> LoroResult<()> {
             let kv = self.external_kv.lock();
             let mut inner = self.inner.lock();
             let Some((next_back_id, next_back_bytes)) = kv
                 .scan(Bound::Unbounded, Bound::Included(&id.to_bytes()))
                 .rfind(|(id, _)| id.len() == 12)
             else {
-                return;
+                return Ok(());
             };
 
             let next_back_id = ID::from_bytes(&next_back_id);
             if next_back_id.peer == id.peer {
                 if inner.mem_parsed_kv.contains_key(&next_back_id) {
-                    return;
+                    return Ok(());
                 }
 
                 let block = match ChangesBlock::from_bytes(next_back_bytes) {
@@ -1879,13 +2208,14 @@ mod mut_inner_kv {
                             "failed to decode external change block"
                         );
                         self.parse_failures.record(next_back_id, &err);
-                        return;
+                        return Err(self.corrupt_block_error().unwrap_err());
                     }
                 };
                 inner
                     .mem_parsed_kv
                     .insert(next_back_id, BlockRef::new(block));
             }
+            Ok(())
         }
     }
 }
@@ -2372,6 +2702,154 @@ mod test {
     }
 
     #[test]
+    fn identical_encoded_block_stays_lazy_and_dirty_cache_shadows_kv() {
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        source.set_change_merge_interval(-1);
+        for _ in 0..40 {
+            let text = source.get_text("t");
+            text.insert(text.len_unicode(), "abcd", PosType::Unicode)
+                .unwrap();
+            source.commit_then_renew();
+        }
+        let bytes = {
+            let oplog = source.oplog().lock();
+            oplog.change_store.encode_all(oplog.vv(), oplog.frontiers())
+        };
+        let store = ChangeStore::new_for_test();
+        store.import_all(bytes).unwrap();
+        let (id, block_bytes) = store
+            .external_kv
+            .lock()
+            .scan(Bound::Unbounded, Bound::Unbounded)
+            .find(|(key, _)| key.len() == 12)
+            .map(|(key, bytes)| (ID::from_bytes(&key), bytes))
+            .unwrap();
+        assert!(!store.inner.lock().mem_parsed_kv.contains_key(&id));
+        let before = store.arena.utf16_len();
+        assert!(store
+            .decode_update_block(block_bytes.clone(), &source.oplog_vv())
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.arena.utf16_len(), before);
+        assert!(!store.inner.lock().mem_parsed_kv.contains_key(&id));
+
+        let original = store.get_change(id).unwrap();
+        let mut dirty = original.block.as_ref().clone();
+        // Model an unflushed mutation. Its stale KV copy must not authorize a
+        // shortcut, even if the imported bytes match that old copy exactly.
+        let mut changes = dirty.content.try_changes().unwrap().clone();
+        changes[0].deps = Frontiers::from_id(ID::new(9, 0));
+        dirty.content = ChangesBlockContent::Changes(Arc::new(changes));
+        dirty.flushed = false;
+        store
+            .inner
+            .lock()
+            .mem_parsed_kv
+            .insert(id, BlockRef::new(dirty));
+        assert!(!store.contains_encoded_block(id, &block_bytes));
+        assert!(!store
+            .decode_update_block(block_bytes, &source.oplog_vv())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn merged_cold_text_overlap_is_accepted_without_parsing_the_known_block() {
+        let history = LoroDoc::new_auto_commit();
+        history.set_peer_id(1).unwrap();
+        history.set_change_merge_interval(-1);
+        for i in 0..40 {
+            history.get_text("t").insert_unicode(i * 2, "a😀").unwrap();
+            history.commit_then_renew();
+        }
+        let target = LoroDoc::new_auto_commit();
+        target
+            .import(&history.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+
+        let merged = LoroDoc::new_auto_commit();
+        merged.set_peer_id(1).unwrap();
+        merged
+            .get_text("t")
+            .insert_unicode(0, &("a😀".repeat(40) + "Z"))
+            .unwrap();
+        merged.commit_then_renew();
+        {
+            let incoming = merged.oplog().lock();
+            let change = (*incoming.get_change_at(ID::new(1, 0)).unwrap()).clone();
+            let local = target.oplog().lock();
+            // cfg(test) loads the frontier block at snapshot import; explicitly
+            // clear that cache to exercise the real cold-block comparison.
+            local.change_store.inner.lock().mem_parsed_kv.clear();
+            let id = ID::new(1, 0);
+            let bytes = local.change_store.unparsed_block_bytes(id).unwrap();
+            assert_ne!(
+                bytes.as_ref(),
+                block_encode::encode_block(&[change.clone()], &incoming.arena)
+            );
+            let suffix = local
+                .check_and_trim_known_part_in_arena(
+                    vec![change],
+                    crate::oplog::known_history::ImportedValues::Exact,
+                    &incoming.arena,
+                )
+                .unwrap();
+            assert_eq!(suffix.len(), 1);
+            assert_eq!(suffix[0].id, ID::new(1, 80));
+            // A general comparison would have populated the parsed cache.
+            assert!(local.change_store.unparsed_block_bytes(id).is_some());
+        }
+        target
+            .import(&merged.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+        assert_eq!(target.get_deep_value(), merged.get_deep_value());
+        assert_eq!(target.oplog_vv(), merged.oplog_vv());
+    }
+
+    #[test]
+    fn repeated_snapshot_updates_allocate_only_the_new_text_and_list_values() {
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        source.set_change_merge_interval(-1);
+        for i in 0..40 {
+            let text = source.get_text("t");
+            text.insert(text.len_unicode(), "wörld 😀", PosType::Unicode)
+                .unwrap();
+            source.get_list("l").push(i).unwrap();
+            source.commit_then_renew();
+        }
+        let target = LoroDoc::new_auto_commit();
+        target
+            .import(&source.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        // Once local history is parsed, repeated snapshots must not allocate
+        // another copy of any known strings, even with Unicode. List values
+        // have no shared store: ops own them.
+        target
+            .oplog()
+            .lock()
+            .change_store
+            .visit_all_changes(&mut |_| {});
+        let text_before = target.oplog().lock().arena.utf16_len();
+        for i in 0..4 {
+            let text = source.get_text("t");
+            text.insert(text.len_unicode(), "Z", PosType::Unicode)
+                .unwrap();
+            source.get_list("l").push(100 + i).unwrap();
+            source.commit_then_renew();
+            target
+                .import(&source.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+            assert_eq!(
+                target.oplog().lock().arena.utf16_len(),
+                text_before + i as usize + 1
+            );
+        }
+        assert_eq!(target.get_deep_value(), source.get_deep_value());
+    }
+
+    #[test]
     fn decoded_block_lamport_range_matches_counter_range() {
         // Regression test for a checkout hang after snapshot import.
         // `ChangesBlock::from_bytes` used the start lamport of the block's last
@@ -2644,6 +3122,61 @@ mod test {
     }
 
     #[test]
+    fn legacy_block_iteration_skips_only_the_broken_block() {
+        for position in 0..3 {
+            let (store, end, _) = kv_only_store_and_next_change();
+            let ids: Vec<_> = store
+                .external_kv
+                .lock()
+                .scan(Bound::Unbounded, Bound::Unbounded)
+                .filter(|(key, _)| key.len() == 12)
+                .map(|(key, _)| ID::from_bytes(&key))
+                .collect();
+            assert!(ids.len() >= 3);
+            let broken = ids[match position {
+                0 => 0,
+                1 => ids.len() / 2,
+                _ => ids.len() - 1,
+            }];
+            truncate_block(&store, broken);
+            let span = IdSpan::new(1, 0, end);
+            let blocks = store.iter_blocks(span);
+            assert_eq!(blocks.len(), ids.len() - 1, "position={position}");
+            assert!(blocks
+                .iter()
+                .all(|(block, _, _)| block.counter_range.0 != broken.counter));
+            assert!(store
+                .corrupt_block_error()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot parse change block"));
+            // The legacy iterator also yields the healthy portions, without bounds asserts.
+            assert!(store.iter_changes(span).count() > 0);
+            assert!(store
+                .try_iter_blocks(span)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot parse change block"));
+        }
+    }
+
+    #[test]
+    fn body_validation_stays_lazy_after_header_reads_and_can_be_reset_by_rollback() {
+        let (store, end, _) = kv_only_store_and_next_change();
+        assert!(store.may_have_unparsed_bodies());
+        assert!(store.get_dag_nodes_that_contains(ID::new(1, 0)).is_some());
+        assert!(store.may_have_unparsed_bodies());
+        let arena = store.arena.checkpoint_for_rollback();
+        store.visit_all_changes(&mut |_| {});
+        assert!(!store.may_have_unparsed_bodies());
+        store.rollback_arena(arena);
+        assert!(store.may_have_unparsed_bodies());
+        assert!(store.get_change(ID::new(1, end - 1)).is_some());
+        store.visit_all_changes(&mut |_| {});
+        assert!(!store.may_have_unparsed_bodies());
+    }
+
+    #[test]
     fn the_creator_resolver_reports_an_unparsable_block_instead_of_panicking() {
         let (store, _, _) = kv_only_store_and_next_change();
         truncate_block(&store, ID::new(1, 0));
@@ -2755,6 +3288,69 @@ mod test {
     }
 
     #[test]
+    fn the_first_dag_reader_reports_unparsable_tree_history_without_changing_state() {
+        let (snapshot, _, peer) = snapshot_with_a_container_only_the_history_knows();
+        for api in ["checkout", "diff", "revert", "frontiers", "travel", "cmp"] {
+            let doc = LoroDoc::new();
+            doc.import(&snapshot).unwrap();
+            truncate_block(&doc.oplog().lock().change_store, ID::new(peer, 0));
+            assert!(doc.oplog().lock().check_history_parsable().is_ok());
+            let value = doc.get_deep_value();
+            let state_frontiers = doc.state_frontiers();
+            let mid = Frontiers::from(ID::new(peer, 10));
+            let result = match api {
+                "checkout" => doc.checkout(&mid).map_err(|err| err.to_string()),
+                "diff" => doc
+                    .diff(&mid, &state_frontiers)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                "revert" => doc.revert_to(&mid).map_err(|err| err.to_string()),
+                "frontiers" => doc
+                    .try_frontiers_to_vv(&mid)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                "travel" => doc
+                    .travel_change_ancestors(&[ID::new(peer, 10)], &mut |_| {
+                        std::ops::ControlFlow::Continue(())
+                    })
+                    .map_err(|err| err.to_string()),
+                "cmp" => doc
+                    .cmp_frontiers(&mid, &state_frontiers)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string()),
+                _ => unreachable!(),
+            };
+            assert!(
+                result.unwrap_err().contains("cannot parse change block"),
+                "{api}"
+            );
+            assert_eq!(doc.get_deep_value(), value, "{api}");
+            assert_eq!(doc.state_frontiers(), state_frontiers, "{api}");
+            assert!(matches!(
+                doc.oplog().lock().check_history_parsable(),
+                Err(LoroError::DecodeError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_detached_fork_records_unparsable_history_before_its_infallible_boundary_panics() {
+        let (snapshot, _, peer) = snapshot_with_a_container_only_the_history_knows();
+        let doc = LoroDoc::new();
+        doc.import(&snapshot).unwrap();
+        truncate_block(&doc.oplog().lock().change_store, ID::new(peer, 0));
+        let value = doc.get_deep_value();
+        doc.detach();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.fork())).is_err());
+        assert_eq!(doc.get_deep_value(), value);
+        assert!(doc
+            .checkout(&doc.oplog_frontiers())
+            .unwrap_err()
+            .to_string()
+            .contains("cannot parse change block"));
+    }
+
+    #[test]
     fn a_recorded_parse_failure_does_not_panic_where_no_error_can_be_returned() {
         // `undo`, `checkout_to_latest` and a detached `fork` run the same checkout and export
         // code as the public entry points, and `unwrap` its result. So the recorded failure
@@ -2818,7 +3414,7 @@ mod test {
         let (store, end, next) = kv_only_store_and_next_change();
         let mut old_vv = VersionVector::new();
         old_vv.insert(1, end);
-        let mut rollback = ChangeStoreRollback::new(old_vv);
+        let mut rollback = ChangeStoreRollback::new(Arc::new(old_vv));
         let arena = store.arena.checkpoint_for_rollback();
         store.insert_change_with_rollback(next.clone(), true, false, &mut rollback);
         assert!(store.get_change(ID::new(1, 0)).is_some());
@@ -2868,7 +3464,7 @@ mod test {
         for c in first {
             rolled_back.insert_change(c.clone(), true, false);
         }
-        let mut rollback = ChangeStoreRollback::new(vv_of(first));
+        let mut rollback = ChangeStoreRollback::new(Arc::new(vv_of(first)));
         let arena_checkpoint = arena.checkpoint_for_rollback();
         for c in &rest[..rest.len() / 2] {
             rolled_back.insert_change_with_rollback(c.clone(), true, false, &mut rollback);

@@ -559,12 +559,7 @@ impl ContainerState for ListState {
                 crate::delta::DeltaItem::Insert { insert: value, .. } => {
                     let mut arr = Vec::new();
                     match &value.values {
-                        either::Either::Left(range) => {
-                            for i in range.to_range() {
-                                let value = doc.arena.get_value(i).unwrap();
-                                arr.push(value);
-                            }
-                        }
+                        either::Either::Left(values) => arr.extend_from_slice(values.as_slice()),
                         either::Either::Right(v) => arr.push(v.clone()),
                     }
                     for arr in ArrayVec::from_many(
@@ -606,7 +601,7 @@ impl ContainerState for ListState {
                 }
                 crate::delta::DeltaItem::Insert { insert: value, .. } => {
                     let len = match &value.values {
-                        either::Either::Left(range) => range.to_range().len(),
+                        either::Either::Left(values) => values.len(),
                         either::Either::Right(_) => 1,
                     };
                     if cursor > projected {
@@ -631,12 +626,7 @@ impl ContainerState for ListState {
         Ok(())
     }
 
-    fn apply_diff(
-        &mut self,
-        diff: InternalDiff,
-        DiffApplyContext { doc, .. }: DiffApplyContext,
-    ) -> LoroResult<()> {
-        let doc = &doc.upgrade().unwrap();
+    fn apply_diff(&mut self, diff: InternalDiff, _: DiffApplyContext) -> LoroResult<()> {
         match diff {
             InternalDiff::ListRaw(delta) => {
                 let mut index = 0;
@@ -648,11 +638,8 @@ impl ContainerState for ListState {
                         crate::delta::DeltaItem::Insert { insert: value, .. } => {
                             let mut arr = Vec::new();
                             match &value.values {
-                                either::Either::Left(range) => {
-                                    for i in range.to_range() {
-                                        let value = doc.arena.get_value(i).unwrap();
-                                        arr.push(value);
-                                    }
+                                either::Either::Left(values) => {
+                                    arr.extend_from_slice(values.as_slice())
                                 }
                                 either::Either::Right(v) => arr.push(v.clone()),
                             }
@@ -783,7 +770,7 @@ mod snapshot {
         ///    - Lamport timestamp (LEB128)
         fn encode_snapshot_fast<W: Write>(&mut self, mut w: W) {
             let value = self.get_value().into_list().unwrap();
-            postcard::to_io(&*value, &mut w).unwrap();
+            crate::state::value_decode::encode_list(&value, &mut w).unwrap();
             let mut peers: ValueRegister<PeerID> = ValueRegister::new();
             let mut ids = Vec::with_capacity(self.len());
             for elem in self.iter_with_id() {
@@ -806,13 +793,7 @@ mod snapshot {
             w.write_all(&id_bytes).unwrap();
         }
         fn decode_value(bytes: &[u8]) -> LoroResult<(LoroValue, &[u8])> {
-            let (value, bytes) = postcard::take_from_bytes(bytes).map_err(|_| {
-                loro_common::LoroError::DecodeError(
-                    "Decode list value failed".to_string().into_boxed_str(),
-                )
-            })?;
-            let value: Vec<LoroValue> = value;
-            Ok((LoroValue::List(value.into()), bytes))
+            crate::state::value_decode::decode_collection(bytes, false)
         }
 
         fn decode_snapshot_fast(

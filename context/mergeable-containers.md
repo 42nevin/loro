@@ -1,6 +1,6 @@
 # Mergeable Container Context
 
-Verified against code 2026-09-29.
+Verified against code 2026-11-12.
 
 Mergeable containers let two peers independently create the same child container
 under a map key and converge to one deterministic container id. The source of
@@ -81,6 +81,34 @@ rewrites the marker.
 
 ## Revert, Apply-Diff, Events, And Undo
 
+### Undoing a map child deletion: identity contract (#1187)
+
+`handler.rs`: `Handler::apply_map_container_diff_value` reconstructs a regular
+child with a fresh ID; `_apply_diff` in `loro.rs` and `UndoManager::container_remap`
+in `undo.rs` remap the diff/undo workflow. This is not an alias for subsequent
+imports: remote operations still target their original container IDs. A remote
+edit to the deleted regular child remains associated with the hidden original
+child and does not appear in the reconstructed visible child, whether imported
+before or after undo. This is the existing identity policy, not a convergence
+failure. Reusing regular child IDs would require resolving concurrent placement
+and state-retention rules; do not implement it by redirecting imports locally.
+
+For a mergeable child, undoing the key's deletion restores its marker. The same
+parent/key/type has the same ID, so retained concurrent edits become visible in
+either import order. This requires a stable parent ID: undo that reconstructs a
+regular ancestor gives its mergeable descendants new IDs too.
+
+Public guidance lives on Rust `UndoManager` and in `crates/loro-wasm/README.md`.
+Use mergeable children for a stable logical slot, remembering that slot reuse
+resurfaces retained state. Give distinct entity lifetimes distinct keys. To undo
+entity deletion while preserving identity, retain the container and change a
+visibility/deleted field rather than deleting its parent map key.
+`crates/loro/tests/map_delete_undo_identity.rs` checks the regular/mergeable cases
+in both arrival orders, including IDs, hidden original state, and peer convergence,
+plus the retained-entity model and the recreated-ancestor boundary.
+
+### Diff state and alignment
+
 A mergeable child that becomes visible again keeps its deterministic cid and its hidden
 state. What a diff consumer needs depends on whether it holds that hidden state:
 
@@ -156,6 +184,17 @@ When to opt in:
   a doc gets main's behavior: the full state is appended to the hidden one. On a doc
   without hidden state both modes give the same result.
 
+Name budget: `MAX_MERGEABLE_ANCESTOR_NAME_BYTES` (1 MiB, `loro-common/src/lib.rs`) bounds
+the summed names of a mergeable container's mergeable ancestors. Registering a container
+registers each ancestor, and each ancestor's name is a prefix of the child's, so an
+unbounded name costs O(n²) time and memory (a 40 KB update took 5 s and 400 MB). Over the
+budget, `is_mergeable`/`parse_mergeable` reject the name, so it is an ordinary root,
+like any malformed prefixed name, on every decode path (updates, JSON, snapshots).
+`parse_mergeable_marker` also rejects markers whose child ID would not be mergeable,
+so a marker never activates a child that reads as a plain top-level root, and
+`ensure_mergeable_*` and `apply_diff`'s remap return `ArgErr`. Each level adds at least
+two bytes, which caps nesting at about 1000 levels.
+
 Known limitations:
 
 - Alignment is content-based and each receiver writes its own ops. Two receivers that each
@@ -173,6 +212,38 @@ Known limitations:
 
 Covered by `crates/loro/tests/mergeable_revert.rs`, `tests/mergeable_container/delete.rs`,
 and `crates/loro-wasm/tests/mergeable.test.ts`.
+
+## Undoing creation and content together (#1255)
+
+Undoing a step that both ensures a mergeable child and writes its content must
+undo the content before hiding the marker. Hiding alone retains state at the
+deterministic id, so a later ensure would bring the undone content back.
+
+There are two boundaries in the Rust implementation:
+
+- `DocState::diffs_to_event` keeps hidden changes for internal `record_changes_only`
+  batches (undo/revert), provided every broken edge in the arena chain is
+  mergeable (`is_hidden_only_by_mergeable_edges`). Their paths are unused;
+  these batches are ordered by arena depth. A broken ordinary edge still
+  omits the entry: its replacement receives full state under a fresh id.
+  Public subscription events still omit unreachable containers.
+- `LoroDoc::order_mergeable_removals` orders edits of initially reachable
+  children and descendants before the map entry that removes or replaces
+  their mergeable marker. It runs before unknown-container preflight and
+  application, including undo's early preflight. Other entries keep their
+  order unless a dependency requires moving them. Already hidden containers
+  keep the normal reachability checks. `Transaction::apply_local_op` and
+  handlers still reject writes to deleted containers; no exception is needed.
+
+Only actual inverse changes are applied. Pre-existing hidden content and
+concurrent remote edits survive. Ordinary map deletion still hides content;
+this does not turn deletion into a recursive clear.
+
+Regression coverage: `crates/loro/tests/mergeable_revert.rs` checks all six
+container kinds, nested mergeable/ordinary descendants, repeated undo/redo,
+remote re-ensure, replay and concurrent text edits. The marker-removal test in
+`unknown_container_atomicity.rs` checks that reordered descendant entries
+cannot bypass the unknown-container rejection.
 
 ## Snapshot And Retention Rules
 

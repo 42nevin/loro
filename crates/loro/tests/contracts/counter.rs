@@ -7,6 +7,17 @@ use loro::{
 use serde_json::json;
 
 #[test]
+fn tiny_counter_increment_round_trips_through_binary_updates() -> LoroResult<()> {
+    let a = LoroDoc::new();
+    a.get_counter("c").increment(1e-17)?;
+    let bytes = a.export(ExportMode::all_updates())?;
+    let b = LoroDoc::new();
+    b.import(&bytes)?;
+    assert_eq!(b.get_counter("c").get_value(), 1e-17);
+    Ok(())
+}
+
+#[test]
 fn detached_counter_attaches_with_value_and_keeps_identity() -> LoroResult<()> {
     let doc = LoroDoc::new();
     let root = doc.get_map("root");
@@ -90,7 +101,9 @@ fn counter_events_json_updates_and_deletion_follow_contract() -> LoroResult<()> 
         &[("counter-local".to_string(), 7.0)]
     );
 
-    let json_updates = doc.export_json_updates(&VersionVector::default(), &doc.oplog_vv());
+    let json_updates = doc
+        .export_json_updates(&VersionVector::default(), &doc.oplog_vv())
+        .unwrap();
     let imported = LoroDoc::new();
     imported.import_json_updates(json_updates)?;
     assert_eq!(
@@ -168,7 +181,9 @@ fn counters_nested_in_tree_meta_and_movable_list_survive_diff_and_snapshot() -> 
     restored.apply_diff(reverse)?;
     assert_eq!(restored.get_deep_value().to_json_value(), json_v1);
 
-    let json_updates = doc.export_json_updates(&VersionVector::default(), &doc.oplog_vv());
+    let json_updates = doc
+        .export_json_updates(&VersionVector::default(), &doc.oplog_vv())
+        .unwrap();
     let imported = LoroDoc::new();
     imported.import_json_updates(json_updates)?;
     assert_eq!(

@@ -4,7 +4,9 @@ use crate::id::{Counter, ID};
 use crate::span::{HasId, HasLamport};
 use crate::sync::Mutex;
 use crate::version::{shrink_frontiers, Frontiers, ImVersionVector, VersionVector};
-use loro_common::{HasCounter, HasCounterSpan, HasIdSpan, HasLamportSpan, PeerID};
+use loro_common::{
+    HasCounter, HasCounterSpan, HasIdSpan, HasLamportSpan, LoroError, LoroResult, PeerID,
+};
 use rle::{HasIndex, HasLength, Mergable, Sliceable};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -17,6 +19,8 @@ use std::sync::Arc;
 use tracing::instrument;
 
 use super::change_store::BatchDecodeInfo;
+#[cfg(debug_assertions)]
+use super::change_store::DebugHeaderNodes;
 use super::ChangeStore;
 
 /// [AppDag] maintains the causal graph of the app.
@@ -28,7 +32,7 @@ pub struct AppDag {
     ///
     /// - All the unparsed op ids must be included in `unparsed_vv`.
     /// - All the parsed and unparsed op ids must be included in `vv`.
-    map: Mutex<im::OrdMap<ID, AppDagNode>>,
+    map: Mutex<imbl::OrdMap<ID, AppDagNode>>,
     /// The latest known frontiers
     frontiers: Frontiers,
     /// The latest known version vector
@@ -57,7 +61,7 @@ pub struct AppDag {
 #[derive(Debug)]
 pub(crate) struct AppDagRollback {
     frontiers: Frontiers,
-    vv: VersionVector,
+    vv: Arc<VersionVector>,
     unparsed_vv: VersionVector,
     shallow_since_frontiers: Frontiers,
     shallow_root_frontiers_deps: Frontiers,
@@ -114,7 +118,9 @@ impl Clone for AppDagNode {
     fn clone(&self) -> Self {
         #[cfg(any(test, feature = "test_utils"))]
         crate::cow_work::dag_node_ref_clone();
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -122,9 +128,15 @@ impl Clone for AppDagNodeInner {
     fn clone(&self) -> Self {
         #[cfg(any(test, feature = "test_utils"))]
         crate::cow_work::dag_node_value_clone();
-        Self { peer: self.peer, cnt: self.cnt, lamport: self.lamport,
-            deps: self.deps.clone(), vv: self.vv.clone(),
-            has_succ: self.has_succ, len: self.len }
+        Self {
+            peer: self.peer,
+            cnt: self.cnt,
+            lamport: self.lamport,
+            deps: self.deps.clone(),
+            vv: self.vv.clone(),
+            has_succ: self.has_succ,
+            len: self.len,
+        }
     }
 }
 
@@ -157,7 +169,7 @@ impl AppDag {
     pub(super) fn new(change_store: ChangeStore) -> Self {
         Self {
             change_store,
-            map: Mutex::new(im::OrdMap::new()),
+            map: Mutex::new(imbl::OrdMap::new()),
             frontiers: Frontiers::default(),
             vv: VersionVector::default(),
             unparsed_vv: Mutex::new(VersionVector::default()),
@@ -187,13 +199,13 @@ impl AppDag {
         &self.shallow_since_frontiers
     }
 
-    pub(crate) fn begin_import_rollback(&mut self) {
+    pub(crate) fn begin_import_rollback(&mut self, old_vv: Arc<VersionVector>) {
         let old_vv_is_empty = self.vv.is_empty();
         let mut rollback = self.import_rollback.lock();
         debug_assert!(rollback.is_none());
         *rollback = Some(AppDagRollback {
             frontiers: self.frontiers.clone(),
-            vv: self.vv.clone(),
+            vv: old_vv,
             unparsed_vv: self.unparsed_vv.lock().clone(),
             shallow_since_frontiers: self.shallow_since_frontiers.clone(),
             shallow_root_frontiers_deps: self.shallow_root_frontiers_deps.clone(),
@@ -240,7 +252,7 @@ impl AppDag {
         drop(map);
 
         self.frontiers = checkpoint.frontiers;
-        self.vv = checkpoint.vv.clone();
+        self.vv = (*checkpoint.vv).clone();
         self.shallow_since_frontiers = checkpoint.shallow_since_frontiers;
         self.shallow_root_frontiers_deps = checkpoint.shallow_root_frontiers_deps;
         self.shallow_since_vv = checkpoint.shallow_since_vv;
@@ -265,7 +277,7 @@ impl AppDag {
         self.pending_txn_node = checkpoint.pending_txn_node;
     }
 
-    fn record_map_entry_before_mutation(&self, map: &im::OrdMap<ID, AppDagNode>, id: ID) {
+    fn record_map_entry_before_mutation(&self, map: &imbl::OrdMap<ID, AppDagNode>, id: ID) {
         if !self
             .import_rollback_has_journal
             .load(AtomicOrdering::Relaxed)
@@ -404,7 +416,7 @@ impl AppDag {
 
     fn try_with_node_mut<R>(
         &self,
-        map: &mut im::OrdMap<ID, AppDagNode>,
+        map: &mut imbl::OrdMap<ID, AppDagNode>,
         id: ID,
         f: impl FnOnce(Option<(ID, &mut AppDagNode)>) -> R,
     ) -> R {
@@ -419,19 +431,6 @@ impl AppDag {
         } else {
             f(None)
         }
-    }
-
-    /// If the lamport of change can be calculated, return Ok, otherwise, Err
-    pub(crate) fn calc_unknown_lamport_change(&self, change: &mut Change) -> Result<(), ()> {
-        for dep in change.deps.iter() {
-            match self.get_lamport(&dep) {
-                Some(lamport) => {
-                    change.lamport = change.lamport.max(lamport + 1);
-                }
-                None => return Err(()),
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn find_deps_of_id(&self, id: ID) -> Frontiers {
@@ -455,15 +454,17 @@ impl AppDag {
     ) -> R {
         self.lazy_load_last_of_peer(peer);
         let mut binding = self.map.lock();
-        let key = binding.range(..=ID::new(peer, Counter::MAX))
-            .next_back().map(|(id, _)| *id);
+        let key = binding
+            .range(..=ID::new(peer, Counter::MAX))
+            .next_back()
+            .map(|(id, _)| *id);
         let last = key.map(|id| {
-                let v = binding.get_mut(&id).expect("selected predecessor");
-                if record_if_before.is_some_and(|old_end| id.counter < old_end) {
-                    self.record_map_entry_before_replacement(id, Some(v.clone()));
-                }
-                (id, v)
-            });
+            let v = binding.get_mut(&id).expect("selected predecessor");
+            if record_if_before.is_some_and(|old_end| id.counter < old_end) {
+                self.record_map_entry_before_replacement(id, Some(v.clone()));
+            }
+            (id, v)
+        });
         f(last)
     }
 
@@ -504,7 +505,7 @@ impl AppDag {
         &self,
         nodes: Vec<AppDagNode>,
         peer: u64,
-        map_input: Option<&mut im::OrdMap<ID, AppDagNode>>,
+        map_input: Option<&mut imbl::OrdMap<ID, AppDagNode>>,
     ) {
         assert!(!nodes.is_empty());
         let mut map_guard = None;
@@ -585,7 +586,7 @@ impl AppDag {
         &self,
         ids: impl IntoIterator<Item = ID>,
         skip_peer: PeerID,
-        map: Option<&mut im::OrdMap<ID, AppDagNode>>,
+        map: Option<&mut imbl::OrdMap<ID, AppDagNode>>,
     ) {
         let mut map_guard = None;
         let map = map.unwrap_or_else(|| {
@@ -633,9 +634,10 @@ impl AppDag {
         }
     }
 
-    fn ensure_lazy_load_node(&self, id: ID) {
-        if self.shallow_since_vv.includes_id(id) {
-            return;
+    fn ensure_lazy_load_node(&self, id: ID) -> LoroResult<()> {
+        // A negative counter is below every node, however much of the peer is loaded.
+        if id.counter < 0 || self.shallow_since_vv.includes_id(id) {
+            return Ok(());
         }
 
         loop {
@@ -646,7 +648,7 @@ impl AppDag {
                 unparsed_vv.get(&id.peer).copied().unwrap_or(0)
             };
             if unparsed_end <= id.counter {
-                return;
+                return Ok(());
             }
 
             let last_unparsed_id = ID::new(id.peer, unparsed_end - 1);
@@ -654,6 +656,10 @@ impl AppDag {
                 .change_store
                 .get_dag_nodes_that_contains(last_unparsed_id)
             else {
+                // An unreadable external block is recorded by ChangeStore; return its
+                // decode error. A parsable store missing an id promised by unparsed_vv
+                // is still an impossible internal inconsistency and must fail fast.
+                self.change_store.corrupt_block_error()?;
                 panic!("unparsed vv don't match with change store. Id:{id} is not in change store")
             };
 
@@ -665,7 +671,10 @@ impl AppDag {
         self.map.lock().len()
     }
 
-    pub(crate) fn set_version_by_fast_snapshot_import(&mut self, v: BatchDecodeInfo) {
+    pub(crate) fn set_version_by_fast_snapshot_import(
+        &mut self,
+        v: BatchDecodeInfo,
+    ) -> LoroResult<()> {
         assert!(self.vv.is_empty());
         *self.unparsed_vv.lock() = v.vv.clone();
         self.vv = v.vv;
@@ -674,13 +683,14 @@ impl AppDag {
             if !f.is_empty() {
                 assert!(f.len() == 1);
                 let id = f.as_single().unwrap();
-                let node = self.get(id).unwrap();
+                let node = self.try_get(id)?.unwrap();
                 assert!(node.cnt == id.counter);
                 self.shallow_root_frontiers_deps = node.deps.clone();
             }
             self.shallow_since_frontiers = f;
             self.shallow_since_vv = ImVersionVector::from_vv(&vv);
         }
+        Ok(())
     }
 
     /// This method is slow and should only be used for debugging and testing.
@@ -706,7 +716,7 @@ impl AppDag {
                 let init_counter = self.shallow_since_vv.get(peer).copied().unwrap_or(0);
                 while end_cnt > init_counter {
                     let cnt = end_cnt - 1;
-                    self.ensure_lazy_load_node(ID::new(*peer, cnt));
+                    self.ensure_lazy_load_node(ID::new(*peer, cnt)).unwrap();
                     end_cnt = self.unparsed_vv.lock().get(peer).copied().unwrap_or(0);
                 }
             }
@@ -830,53 +840,51 @@ impl AppDag {
         false
     }
 
+    /// Panics when a dependency block cannot be parsed. Production callers use
+    /// [`Self::try_import_deps_before_shallow_root`].
+    #[allow(dead_code)]
     pub(crate) fn import_deps_before_shallow_root(&self, deps: &Frontiers) -> bool {
+        self.try_import_deps_before_shallow_root(deps).unwrap()
+    }
+
+    pub(crate) fn try_import_deps_before_shallow_root(&self, deps: &Frontiers) -> LoroResult<bool> {
         if self.shallow_since_vv.is_empty() {
-            return false;
+            return Ok(false);
         }
 
         if deps.is_empty() {
-            return true;
+            return Ok(true);
         }
 
-        // Deps equal to the root's own deps describe a change CONCURRENT with
-        // the root frontier op: its causal past is covered by the root state,
-        // so the boundary shortcut in `frontiers_to_vv` would resolve it to
-        // the shallow vv below. But the dep ids themselves are trimmed from
-        // the dag, so no lamport can be computed for such a change — it would
-        // be parked as pending and then panic in `calc_unknown_lamport_change`.
-        // Reject it like any other pre-root update.
-        if deps == &self.shallow_root_frontiers_deps {
-            return true;
+        // Check ids before resolving the frontier: the root's own deps resolve
+        // to the shallow VV even though their DAG nodes have been trimmed.
+        if Self::deps_reach_trimmed_history(&self.shallow_since_vv, deps) {
+            return Ok(true);
         }
 
         let shallow_vv = VersionVector::from_im_vv(&self.shallow_since_vv);
-        if let Some(vv) = self.frontiers_to_vv(deps) {
-            return !vv.includes_vv(&shallow_vv);
-        }
+        Ok(self
+            .try_frontiers_to_vv(deps)?
+            .is_some_and(|vv| !vv.includes_vv(&shallow_vv)))
+    }
 
-        // Import only needs to reject updates whose causal source is older than
-        // the shallow root. A dependency set that touches the retained boundary
-        // can still be a valid post-root update, even when the rest of the deps
-        // are imported later in the same batch.
-        if deps
-            .iter()
-            .any(|id| self.shallow_since_frontiers.contains(&id))
-        {
-            return false;
-        }
-
-        deps.iter().any(|id| self.shallow_since_vv.includes_id(id))
+    pub(crate) fn deps_reach_trimmed_history(
+        shallow_vv: &ImVersionVector,
+        deps: &Frontiers,
+    ) -> bool {
+        deps.iter().any(|id| shallow_vv.includes_id(id))
     }
 
     /// Travel the ancestors of the given id, and call the callback for each node
     ///
-    /// It will travel the ancestors in the reverse order (from the greatest lamport to the smallest)
-    pub(crate) fn travel_ancestors(
+    /// It will travel the ancestors in the reverse order (from the greatest lamport to the smallest).
+    /// The callback returns `Continue(false)` to skip a node's own ancestors; they are still
+    /// visited if another path reaches them.
+    pub(crate) fn try_travel_ancestors(
         &self,
         id: ID,
         f: &mut dyn FnMut(&AppDagNode) -> ControlFlow<(), bool>,
-    ) {
+    ) -> LoroResult<()> {
         struct PendingNode(AppDagNode);
         impl PartialEq for PendingNode {
             fn eq(&self, other: &Self) -> bool {
@@ -900,7 +908,9 @@ impl AppDag {
 
         let mut visited = FxHashSet::default();
         let mut pending: BinaryHeap<PendingNode> = BinaryHeap::new();
-        pending.push(PendingNode(self.get(id).unwrap()));
+        pending.push(PendingNode(
+            self.try_get(id)?.ok_or(LoroError::FrontiersNotFound(id))?,
+        ));
         while let Some(PendingNode(node)) = pending.pop() {
             match f(&node) {
                 ControlFlow::Break(()) => break,
@@ -909,7 +919,7 @@ impl AppDag {
             }
 
             for dep in node.deps.iter() {
-                let Some(dep_node) = self.get(dep) else {
+                let Some(dep_node) = self.try_get(dep)? else {
                     continue;
                 };
                 if visited.contains(&dep_node.id_start()) {
@@ -920,6 +930,7 @@ impl AppDag {
                 pending.push(PendingNode(dep_node));
             }
         }
+        Ok(())
     }
 
     pub(crate) fn update_version_on_new_local_op(
@@ -982,7 +993,7 @@ impl AppDag {
     }
 }
 
-fn check_always_dep_on_last_id(map: &im::OrdMap<ID, AppDagNode>) {
+fn check_always_dep_on_last_id(map: &imbl::OrdMap<ID, AppDagNode>) {
     for (_, node) in map.iter() {
         for dep in node.deps.iter() {
             let Some((&dep_id, dep_node)) = map.range(..=dep).next_back() else {
@@ -1105,24 +1116,28 @@ impl Dag for AppDag {
     }
 
     fn get(&self, id: ID) -> Option<Self::Node> {
-        self.ensure_lazy_load_node(id);
+        self.try_get(id).unwrap()
+    }
+
+    fn try_get(&self, id: ID) -> LoroResult<Option<Self::Node>> {
+        self.ensure_lazy_load_node(id)?;
         let binding = self.map.lock();
         if let Some(x) = binding.range(..=id).next_back() {
             if x.1.contains_id(id) {
                 // PERF: do we need to optimize clone like this?
                 // by adding another layer of Arc?
-                return Some(x.1.clone());
+                return Ok(Some(x.1.clone()));
             }
         }
 
         if let Some(node) = &self.pending_txn_node {
             if node.peer == id.peer && node.cnt <= id.counter {
                 assert!(node.cnt + node.len as Counter > id.counter);
-                return Some(node.clone());
+                return Ok(Some(node.clone()));
             }
         }
 
-        None
+        Ok(None)
     }
 
     fn vv(&self) -> &VersionVector {
@@ -1132,6 +1147,24 @@ impl Dag for AppDag {
     fn contains(&self, id: ID) -> bool {
         self.vv.includes_id(id)
     }
+
+    fn is_pruned(&self, id: ID) -> bool {
+        self.shallow_since_vv.includes_id(id)
+    }
+
+    fn is_before_shallow_root(&self, frontiers: &Frontiers) -> bool {
+        AppDag::is_before_shallow_root(self, frontiers)
+    }
+}
+
+/// A vv already stored on parsed nodes, or why that read cannot answer.
+#[cfg(debug_assertions)]
+enum ResidentVv {
+    Ready(VersionVector),
+    /// The id is not parsed, or its vv has not been filled in yet.
+    NotCached,
+    /// The node map could not be locked.
+    Unavailable,
 }
 
 impl AppDag {
@@ -1146,7 +1179,46 @@ impl AppDag {
         })
     }
 
+    /// Give `node` a version vector the caller already knows, the vv of `node.deps`, so that
+    /// resolving it does not walk to the root on a lazily loaded DAG.
+    ///
+    /// A dep with a cached vv is left to [`Self::try_ensure_vv_for`]: one step from there shares
+    /// structure with that vv, while `from_vv` builds a whole new map.
+    pub(crate) fn seed_vv_of_deps(
+        &self,
+        node: &AppDagNode,
+        deps_vv: &VersionVector,
+    ) -> LoroResult<()> {
+        if node.vv.as_ref().is_some() {
+            return Ok(());
+        }
+        for dep in node.deps.iter() {
+            if self.try_get(dep)?.is_some_and(|d| d.vv.as_ref().is_some()) {
+                return Ok(());
+            }
+        }
+        let mut map = self.map.lock();
+        if let Some(current) = map.get_mut(&node.id_start()) {
+            if current.peer == node.peer
+                && current.cnt == node.cnt
+                && current.lamport == node.lamport
+                && current.deps == node.deps
+                && current.vv.is_none()
+            {
+                Arc::make_mut(&mut current.inner).vv = Some(ImVersionVector::from_vv(deps_vv));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_vv_for(&self, target_node: &AppDagNode) -> ImVersionVector {
+        self.try_ensure_vv_for(target_node).unwrap()
+    }
+
+    pub(crate) fn try_ensure_vv_for(
+        &self,
+        target_node: &AppDagNode,
+    ) -> LoroResult<ImVersionVector> {
         // A captured handle is immutable and may predate a map replacement.
         // Refresh only an identical causal start; length and successor flags do
         // not change its pre-node vector. Slices and pending nodes need not be
@@ -1156,16 +1228,24 @@ impl AppDag {
         }
         let mut local = BTreeMap::<ID, (AppDagNode, ImVersionVector)>::new();
         let known = |node: &AppDagNode, local: &BTreeMap<ID, (AppDagNode, ImVersionVector)>| {
-            node.vv.clone().or_else(|| {
-                self.map.lock().get(&node.id_start())
-                    .filter(|current| same_start(current, node))
-                    .and_then(|current| current.vv.clone())
-            }).or_else(|| local.get(&node.id_start())
-                .filter(|(current, _)| same_start(current, node))
-                .map(|(_, vv)| vv.clone()))
+            node.vv
+                .clone()
+                .or_else(|| {
+                    self.map
+                        .lock()
+                        .get(&node.id_start())
+                        .filter(|current| same_start(current, node))
+                        .and_then(|current| current.vv.clone())
+                })
+                .or_else(|| {
+                    local
+                        .get(&node.id_start())
+                        .filter(|(current, _)| same_start(current, node))
+                        .map(|(_, vv)| vv.clone())
+                })
         };
         if let Some(vv) = known(target_node, &local) {
-            return vv;
+            return Ok(vv);
         }
         // Preserve iterative dependency order and diamond deduplication. No map
         // lock crosses lazy loading, and no owner shares a mutable result cell.
@@ -1182,19 +1262,25 @@ impl AppDag {
             } else {
                 let mut all_deps_processed = true;
                 for id in top_node.deps.iter() {
-                    let Some(node) = self.get(id) else {
-                        if self.shallow_since_vv.includes_id(id) { continue; }
+                    let Some(node) = self.try_get(id)? else {
+                        if self.shallow_since_vv.includes_id(id) {
+                            continue;
+                        }
                         panic!("deps should be in the dag");
                     };
                     if known(&node, &local).is_none() {
-                        if all_deps_processed { stack.push(top_node.clone()); }
+                        if all_deps_processed {
+                            stack.push(top_node.clone());
+                        }
                         all_deps_processed = false;
                         stack.push(node);
                     }
                 }
-                if !all_deps_processed { continue; }
+                if !all_deps_processed {
+                    continue;
+                }
                 for id in top_node.deps.iter() {
-                    let Some(node) = self.get(id) else {
+                    let Some(node) = self.try_get(id)? else {
                         if self.shallow_since_vv.includes_id(id) {
                             ans_vv.extend_to_include_vv(self.shallow_since_vv.iter());
                             continue;
@@ -1202,8 +1288,11 @@ impl AppDag {
                         panic!("deps should be in the dag");
                     };
                     let dep_vv = known(&node, &local).expect("processed dependency vector");
-                    if ans_vv.is_empty() { ans_vv = dep_vv; }
-                    else { ans_vv.extend_to_include_vv(dep_vv.iter()); }
+                    if ans_vv.is_empty() {
+                        ans_vv = dep_vv;
+                    } else {
+                        ans_vv.extend_to_include_vv(dep_vv.iter());
+                    }
                     // A detached slice can depend on an interior operation of
                     // an unsplit node. Include the dependency, not the whole
                     // enclosing range, without lowering other dep coverage.
@@ -1211,8 +1300,13 @@ impl AppDag {
                 }
             }
             let mut map = self.map.lock();
-            if map.get(&top_node.id_start()).is_some_and(|current| same_start(current, &top_node)) {
-                let current = map.get_mut(&top_node.id_start()).expect("matched causal start");
+            if map
+                .get(&top_node.id_start())
+                .is_some_and(|current| same_start(current, &top_node))
+            {
+                let current = map
+                    .get_mut(&top_node.id_start())
+                    .expect("matched causal start");
                 if current.vv.is_none() {
                     Arc::make_mut(&mut current.inner).vv = Some(ans_vv);
                 }
@@ -1222,7 +1316,7 @@ impl AppDag {
                 local.insert(top_node.id_start(), (top_node, ans_vv));
             }
         }
-        known(target_node, &local).expect("processed target vector")
+        Ok(known(target_node, &local).expect("processed target vector"))
     }
 
     /// Compare the causal order of two versions.
@@ -1238,43 +1332,305 @@ impl AppDag {
     }
 
     pub fn get_lamport(&self, id: &ID) -> Option<Lamport> {
-        self.get(*id).and_then(|node| {
+        self.try_get_lamport(id).unwrap()
+    }
+
+    pub fn try_get_lamport(&self, id: &ID) -> LoroResult<Option<Lamport>> {
+        Ok(self.try_get(*id)?.and_then(|node| {
             assert!(id.counter >= node.cnt);
             if node.cnt + node.len as Counter > id.counter {
                 Some(node.lamport + (id.counter - node.cnt) as Lamport)
             } else {
                 None
             }
-        })
+        }))
     }
 
     pub fn get_change_lamport_from_deps(&self, deps: &Frontiers) -> Option<Lamport> {
+        self.try_get_change_lamport_from_deps(deps).unwrap()
+    }
+
+    pub fn try_get_change_lamport_from_deps(
+        &self,
+        deps: &Frontiers,
+    ) -> LoroResult<Option<Lamport>> {
         let mut lamport = 0;
         for id in deps.iter() {
-            let x = self.get_lamport(&id)?;
+            let Some(x) = self.try_get_lamport(&id)? else {
+                return Ok(None);
+            };
             lamport = lamport.max(x + 1);
         }
 
-        Some(lamport)
+        Ok(Some(lamport))
     }
 
     /// Convert a frontiers to a version vector
     ///
     /// If the frontiers version is not found in the dag, return None
     pub fn frontiers_to_vv(&self, frontiers: &Frontiers) -> Option<VersionVector> {
+        self.try_frontiers_to_vv(frontiers).unwrap()
+    }
+
+    pub fn try_frontiers_to_vv(&self, frontiers: &Frontiers) -> LoroResult<Option<VersionVector>> {
         if frontiers == &self.shallow_root_frontiers_deps {
             let vv = VersionVector::from_im_vv(&self.shallow_since_vv);
-            return Some(vv);
+            return Ok(Some(vv));
         }
 
         let mut vv: VersionVector = Default::default();
         for id in frontiers.iter() {
-            let x = self.get(id)?;
-            let target_vv = self.ensure_vv_for(&x);
+            let Some(x) = self.try_get(id)? else {
+                return Ok(None);
+            };
+            let target_vv = self.try_ensure_vv_for(&x)?;
             vv.extend_to_include_vv(target_vv.iter());
             vv.extend_to_include_last_id(id);
         }
 
+        Ok(Some(vv))
+    }
+
+    pub(crate) fn is_trimmed_and_unresolved(&self, dep: ID) -> bool {
+        self.shallow_since_vv.includes_id(dep)
+            && Frontiers::from_id(dep) != self.shallow_root_frontiers_deps
+    }
+
+    /// Whether `dep` (known to be in `self.vv`) causally covers `target` (also in `self.vv`).
+    /// Returns `Ok(None)` when `dep` is trimmed below the shallow root and cannot be resolved.
+    pub(crate) fn try_does_id_cover(&self, dep: ID, target: ID) -> LoroResult<Option<bool>> {
+        if dep.peer == target.peer {
+            return Ok(Some(dep.counter >= target.counter));
+        }
+        if Frontiers::from_id(dep) == self.shallow_root_frontiers_deps {
+            return Ok(Some(self.shallow_since_vv.includes_id(target)));
+        }
+        let Some(dep_node) = self.try_get(dep)? else {
+            return Ok(None);
+        };
+        if let Some(vv) = dep_node.vv.as_ref() {
+            return Ok(Some(vv.includes_id(target)));
+        }
+        if self.unparsed_vv.lock().is_empty() {
+            let vv = self.try_ensure_vv_for(&dep_node)?;
+            return Ok(Some(vv.includes_id(target)));
+        }
+        // Cold snapshot DAG: avoid parsing history down to counter 0.
+        if self.shallow_since_vv.includes_id(target) {
+            return Ok(Some(true));
+        }
+        let Some(target_lamport) = self.try_get_lamport(&target)? else {
+            return Ok(None);
+        };
+        if dep_node.lamport <= target_lamport {
+            return Ok(Some(false));
+        }
+        let mut visited = FxHashSet::default();
+        visited.insert(dep_node.id_start());
+        let mut stack = vec![dep_node];
+        while let Some(node) = stack.pop() {
+            if let Some(vv) = node.vv.as_ref() {
+                if vv.includes_id(target) {
+                    return Ok(Some(true));
+                }
+                continue;
+            }
+            if node.deps == self.shallow_root_frontiers_deps {
+                if self.shallow_since_vv.includes_id(target) {
+                    return Ok(Some(true));
+                }
+                continue;
+            }
+            for next_dep in node.deps.iter() {
+                if next_dep.peer == target.peer && next_dep.counter >= target.counter {
+                    return Ok(Some(true));
+                }
+                if self.shallow_since_vv.includes_id(next_dep) {
+                    continue;
+                }
+                let Some(next_node) = self.try_get(next_dep)? else {
+                    continue;
+                };
+                if next_node.lamport <= target_lamport {
+                    continue;
+                }
+                if visited.insert(next_node.id_start()) {
+                    stack.push(next_node);
+                }
+            }
+        }
+        Ok(Some(false))
+    }
+
+    /// The vv of `frontiers`, without inserting DAG nodes or caching blocks.
+    ///
+    /// [`Self::try_frontiers_to_vv`] loads every ancestor into the parsed map. Debug checks
+    /// that run on a cold import must not do that: the lazy-history tests count those nodes.
+    /// Block headers already carry deps, so the same walk reads them without writing the
+    /// store. A vv already cached on a resident node is reused.
+    ///
+    /// `None` means the check cannot be done. A header was truncated or corrupt, the id is
+    /// not loaded, or a lock could not be taken. That is not an invariant failure; the
+    /// caller's real read returns the error.
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_vv_of_frontiers(&self, frontiers: &Frontiers) -> Option<VersionVector> {
+        if frontiers == &self.shallow_root_frontiers_deps {
+            return Some(VersionVector::from_im_vv(&self.shallow_since_vv));
+        }
+        if frontiers.is_empty() {
+            return Some(VersionVector::default());
+        }
+        if frontiers == &self.frontiers {
+            return Some(self.vv.clone());
+        }
+        match self.debug_vv_from_resident_nodes(frontiers) {
+            ResidentVv::Ready(vv) => return Some(vv),
+            ResidentVv::Unavailable => return None,
+            ResidentVv::NotCached => {}
+        }
+        self.debug_vv_from_block_headers(frontiers)
+    }
+
+    /// Compose a vv from nodes already in the map. Does not load anything.
+    #[cfg(debug_assertions)]
+    fn debug_vv_from_resident_nodes(&self, frontiers: &Frontiers) -> ResidentVv {
+        let Some(map) = self.map.try_lock() else {
+            return ResidentVv::Unavailable;
+        };
+        let mut vv = VersionVector::default();
+        for id in frontiers.iter() {
+            let node = if let Some((_, node)) = map.range(..=id).next_back() {
+                if node.contains_id(id) {
+                    node.clone()
+                } else {
+                    return ResidentVv::NotCached;
+                }
+            } else if self
+                .pending_txn_node
+                .as_ref()
+                .is_some_and(|node| node.contains_id(id))
+            {
+                self.pending_txn_node.clone().unwrap()
+            } else {
+                return ResidentVv::NotCached;
+            };
+            let Some(node_vv) = node.vv.as_ref() else {
+                return ResidentVv::NotCached;
+            };
+            vv.extend_to_include_vv(node_vv.iter());
+            vv.extend_to_include_last_id(id);
+        }
+        ResidentVv::Ready(vv)
+    }
+
+    /// Walk deps recorded in change-block headers. Does not cache blocks or DAG nodes.
+    ///
+    /// `None` when a header cannot be read or an id is not in the store. The caller skips
+    /// the check instead of panicking.
+    #[cfg(debug_assertions)]
+    fn debug_vv_from_block_headers(&self, frontiers: &Frontiers) -> Option<VersionVector> {
+        let mut nodes: BTreeMap<ID, AppDagNode> = BTreeMap::new();
+        let mut load = |id: ID| -> Option<AppDagNode> {
+            if let Some((_, node)) = nodes.range(..=id).next_back() {
+                if node.contains_id(id) {
+                    return Some(node.clone());
+                }
+            }
+            if let Some(pending) = &self.pending_txn_node {
+                if pending.contains_id(id) {
+                    nodes.insert(pending.id_start(), pending.clone());
+                    return Some(pending.clone());
+                }
+            }
+            let found = match self.change_store.debug_read_dag_nodes(id) {
+                DebugHeaderNodes::Found(found) => found,
+                DebugHeaderNodes::Missing | DebugHeaderNodes::Unreadable => return None,
+            };
+            let mut hit = None;
+            for node in found {
+                if node.contains_id(id) {
+                    hit = Some(node.clone());
+                }
+                nodes.insert(node.id_start(), node);
+            }
+            hit
+        };
+
+        let mut memo: BTreeMap<ID, ImVersionVector> = BTreeMap::new();
+        let mut stack: Vec<AppDagNode> = Vec::new();
+        for id in frontiers.iter() {
+            stack.push(load(id)?);
+        }
+        let mut steps = 0usize;
+        while let Some(top) = stack.pop() {
+            steps += 1;
+            if steps > 1_000_000 {
+                return None;
+            }
+            let key = top.id_start();
+            if memo.contains_key(&key) || top.vv.as_ref().is_some() {
+                continue;
+            }
+            if top.deps == self.shallow_root_frontiers_deps {
+                let mut ans = ImVersionVector::default();
+                for (&peer, &counter) in self.shallow_since_vv.iter() {
+                    ans.insert(peer, counter);
+                }
+                memo.insert(key, ans);
+                continue;
+            }
+
+            let mut missing = Vec::new();
+            for dep in top.deps.iter() {
+                if self.shallow_since_vv.includes_id(dep) {
+                    continue;
+                }
+                let dep_node = load(dep)?;
+                if dep_node.vv.as_ref().is_none() && !memo.contains_key(&dep_node.id_start()) {
+                    missing.push(dep_node);
+                }
+            }
+            if !missing.is_empty() {
+                stack.push(top);
+                stack.extend(missing);
+                continue;
+            }
+
+            let mut ans = ImVersionVector::default();
+            for dep in top.deps.iter() {
+                if self.shallow_since_vv.includes_id(dep) {
+                    ans.extend_to_include_vv(self.shallow_since_vv.iter());
+                    continue;
+                }
+                let dep_node = load(dep)?;
+                let dep_vv = if let Some(vv) = dep_node.vv.as_ref() {
+                    vv.clone()
+                } else {
+                    memo.get(&dep_node.id_start())?.clone()
+                };
+                if ans.is_empty() {
+                    ans = dep_vv;
+                } else {
+                    ans.extend_to_include_vv(dep_vv.iter());
+                }
+                // Block headers are whole changes, and a dep can point into the
+                // middle of one. Include up to that id, not the change's end.
+                ans.extend_to_include_last_id(dep);
+            }
+            memo.insert(key, ans);
+        }
+
+        let mut vv = VersionVector::default();
+        for id in frontiers.iter() {
+            let node = load(id)?;
+            let node_vv = if let Some(cached) = node.vv.as_ref() {
+                cached.clone()
+            } else {
+                memo.get(&node.id_start())?.clone()
+            };
+            vv.extend_to_include_vv(node_vv.iter());
+            vv.extend_to_include_last_id(id);
+        }
         Some(vv)
     }
 
@@ -1338,17 +1694,36 @@ impl AppDag {
         shrink_frontiers(&last_ids, self).unwrap()
     }
 
+    /// [`Self::try_vv_to_frontiers`] for a caller that cannot report an absent id:
+    /// ids outside this history cannot be minimized, so the last id of every peer
+    /// is returned as it is. Using such frontiers reports `FrontiersNotFound`.
     pub fn vv_to_frontiers(&self, vv: &VersionVector) -> Frontiers {
+        match self.try_vv_to_frontiers(vv) {
+            Ok(frontiers) => frontiers,
+            Err(LoroError::FrontiersNotFound(_)) => self.last_ids_of_vv(vv),
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    pub fn try_vv_to_frontiers(&self, vv: &VersionVector) -> LoroResult<Frontiers> {
+        // The current version already has a maintained frontier.
         if vv == &self.vv {
-            return self.frontiers.clone();
+            return Ok(self.frontiers.clone());
         }
         if vv.is_empty() {
-            return Default::default();
+            return Ok(Default::default());
         }
 
-        let this = vv;
-        let last_ids: Frontiers = this
-            .iter()
+        let last_ids = self.last_ids_of_vv(vv);
+        if last_ids.is_empty() {
+            return Ok(self.shallow_since_frontiers.clone());
+        }
+
+        crate::version::try_shrink_frontiers(&last_ids, self)
+    }
+
+    fn last_ids_of_vv(&self, vv: &VersionVector) -> Frontiers {
+        vv.iter()
             .filter_map(|(client_id, cnt)| {
                 if *cnt <= 0 {
                     return None;
@@ -1363,13 +1738,7 @@ impl AppDag {
 
                 Some(ID::new(*client_id, cnt - 1))
             })
-            .collect();
-
-        if last_ids.is_empty() {
-            return self.shallow_since_frontiers.clone();
-        }
-
-        shrink_frontiers(&last_ids, self).unwrap()
+            .collect()
     }
 
     pub(crate) fn frontiers_to_next_lamport(&self, frontiers: &Frontiers) -> Lamport {
@@ -1424,17 +1793,56 @@ impl AppDag {
         a: &Frontiers,
         b: &Frontiers,
     ) -> Result<Option<Ordering>, FrontiersNotIncluded> {
-        let a = self.frontiers_to_vv(a).ok_or(FrontiersNotIncluded)?;
-        let b = self.frontiers_to_vv(b).ok_or(FrontiersNotIncluded)?;
+        let a = self
+            .try_frontiers_to_vv(a)
+            .map_err(FrontiersNotIncluded::unreadable)?
+            .ok_or(FrontiersNotIncluded)?;
+        let b = self
+            .try_frontiers_to_vv(b)
+            .map_err(FrontiersNotIncluded::unreadable)?
+            .ok_or(FrontiersNotIncluded)?;
         Ok(a.partial_cmp(&b))
     }
 }
 
+/// Frontiers were not found, or comparing them had to read history that cannot
+/// be parsed.
+///
+/// Construct an absent-frontiers error with the [`FrontiersNotIncluded`]
+/// constant. That construction still compiles, but an exhaustive `match` of
+/// `Err(FrontiersNotIncluded)` does not (`E0004`): the struct has a private
+/// field, so a `history_error: Some(_)` pattern cannot be written from another
+/// crate (`E0451`). Downstream code must use `Err(_)`. An unreadable-history
+/// error is not equal to the [`FrontiersNotIncluded`] constant.
 #[derive(Debug, PartialEq, Eq)]
-pub struct FrontiersNotIncluded;
+pub struct FrontiersNotIncluded {
+    history_error: Option<Box<str>>,
+}
+
+/// Absent frontiers. Not equal to an error produced from unreadable history.
+///
+/// See [`FrontiersNotIncluded`] for why an exhaustive match of this value does
+/// not compile.
+#[allow(non_upper_case_globals)]
+pub const FrontiersNotIncluded: FrontiersNotIncluded = FrontiersNotIncluded {
+    history_error: None,
+};
+
+impl FrontiersNotIncluded {
+    pub(crate) fn unreadable(error: LoroError) -> Self {
+        Self {
+            history_error: Some(error.to_string().into_boxed_str()),
+        }
+    }
+}
+
 impl Display for FrontiersNotIncluded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The given Frontiers are not included by the doc")
+        f.write_str(
+            self.history_error
+                .as_deref()
+                .unwrap_or("The given Frontiers are not included by the doc"),
+        )
     }
 }
 
@@ -1473,8 +1881,22 @@ mod ensure_vv_for_tests {
         let value = branch.ensure_vv_for(&stale);
         assert_eq!(value.get(&1).copied(), Some(3));
         assert_eq!(branch.ensure_vv_for(&stale), value);
-        assert!(dag.map.lock().get(&x.id_start()).unwrap().vv.as_ref().is_none());
-        assert!(dag.map.lock().get(&y.id_start()).unwrap().vv.as_ref().is_none());
+        assert!(dag
+            .map
+            .lock()
+            .get(&x.id_start())
+            .unwrap()
+            .vv
+            .as_ref()
+            .is_none());
+        assert!(dag
+            .map
+            .lock()
+            .get(&y.id_start())
+            .unwrap()
+            .vv
+            .as_ref()
+            .is_none());
         assert_eq!(dag.ensure_vv_for(&y), value);
         assert_eq!(branch.ensure_vv_for(&stale), value);
     }
@@ -1529,7 +1951,7 @@ mod ensure_vv_for_tests {
         dag.vv.insert(1, 2);
         dag.frontiers = Frontiers::from_id(ID::new(1, 1));
         let sibling = dag.fork_cow(empty_store_for_ownership_test());
-        dag.begin_import_rollback();
+        dag.begin_import_rollback(Arc::new(dag.vv.clone()));
         {
             let mut map = dag.map.lock();
             dag.record_map_entry_before_mutation(&map, x.id_start());
@@ -1537,9 +1959,18 @@ mod ensure_vv_for_tests {
         }
         dag.vv.insert(1, 4);
         dag.frontiers = Frontiers::from_id(ID::new(1, 3));
-        assert!(dag.ensure_vv_for(&dag.get(ID::new(1, 3)).unwrap()).is_empty());
+        assert!(dag
+            .ensure_vv_for(&dag.get(ID::new(1, 3)).unwrap())
+            .is_empty());
         assert_eq!(sibling.map.lock().get(&x.id_start()).unwrap().len, 2);
-        assert!(sibling.map.lock().get(&x.id_start()).unwrap().vv.as_ref().is_none());
+        assert!(sibling
+            .map
+            .lock()
+            .get(&x.id_start())
+            .unwrap()
+            .vv
+            .as_ref()
+            .is_none());
         dag.rollback_import();
         assert_eq!(dag.vv, sibling.vv);
         assert_eq!(dag.frontiers, sibling.frontiers);
@@ -1562,6 +1993,15 @@ mod ensure_vv_for_tests {
         dag.shallow_since_frontiers = Frontiers::from_id(ID::new(1, 2));
         dag.shallow_root_frontiers_deps = root_deps;
         dag
+    }
+
+    #[test]
+    #[should_panic(expected = "unparsed vv don't match with change store")]
+    fn a_missing_node_without_a_parse_failure_remains_an_internal_invariant() {
+        let store = ChangeStore::new_mem(&SharedArena::new(), Arc::new(AtomicI64::new(0)));
+        let dag = AppDag::new(store);
+        dag.unparsed_vv.lock().insert(1, 1);
+        let _ = dag.try_get(ID::new(1, 0));
     }
 
     /// Regression for loro-dev/loro#929: when computing the vv for a node
@@ -1630,6 +2070,16 @@ mod ensure_vv_for_tests {
         // The boundary shortcut resolves these deps to the shallow vv...
         assert!(dag.frontiers_to_vv(&deps).is_some());
         // ...but the import check must still reject them.
+        assert!(dag.import_deps_before_shallow_root(&deps));
+    }
+
+    #[test]
+    fn import_deps_before_shallow_root_rejects_boundary_with_trimmed_peer() {
+        let mut dag = make_shallow_dag_for_import_deps();
+        // Use a distinct peer because a frontier stores at most one id per peer.
+        dag.shallow_since_vv.insert(2, 1);
+        let mut deps = Frontiers::from(ID::new(1, 2));
+        deps.push(ID::new(2, 0));
         assert!(dag.import_deps_before_shallow_root(&deps));
     }
 

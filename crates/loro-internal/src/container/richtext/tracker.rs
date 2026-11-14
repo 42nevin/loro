@@ -6,6 +6,7 @@ use generic_btree::{
 };
 use loro_common::{Counter, HasId, HasIdSpan, IdFull, IdSpan, Lamport, PeerID, ID};
 use rle::HasLength as _;
+use rustc_hash::FxHashSet;
 use tracing::instrument;
 
 use crate::{cursor::AbsolutePosition, VersionVector};
@@ -33,6 +34,8 @@ pub(crate) struct Tracker {
     current_vv: VersionVector,
     rope: CrdtRope,
     id_to_cursor: IdToCursor,
+    /// Whether a delete or a move removed part of an `UNKNOWN_PEER_ID` span.
+    deleted_unknown: bool,
 }
 
 impl Default for Tracker {
@@ -49,6 +52,7 @@ impl Tracker {
             id_to_cursor: IdToCursor::default(),
             applied_vv: Default::default(),
             current_vv: Default::default(),
+            deleted_unknown: false,
         };
 
         let result = this.rope.tree.push(FugueSpan {
@@ -78,6 +82,7 @@ impl Tracker {
             id_to_cursor: IdToCursor::default(),
             applied_vv: Default::default(),
             current_vv: Default::default(),
+            deleted_unknown: false,
         }
     }
 
@@ -91,31 +96,48 @@ impl Tracker {
         &self.current_vv
     }
 
-    pub(crate) fn insert(&mut self, mut op_id: IdFull, mut pos: usize, mut content: RichtextChunk) {
-        // trace!(
-        //     "TrackerInsert op_id = {:#?}, pos = {:#?}, content = {:#?}",
-        //     op_id,
-        //     &pos,
-        //     &content
-        // );
-        // tracing::span!(tracing::Level::INFO, "TrackerInsert");
-        if let ControlFlow::Break(_) =
-            self.skip_applied(op_id.id(), content.len(), |applied_counter_end| {
-                // the op is partially included, need to slice the content
-                let start = (applied_counter_end - op_id.counter) as usize;
-                op_id.lamport += (applied_counter_end - op_id.counter) as Lamport;
-                op_id.counter = applied_counter_end;
-                pos += start;
-                content = content.slice(start..);
-            })
-        {
+    /// While false, no diff of this tracker, retreats included, inserts an
+    /// `Unknown` chunk.
+    #[inline]
+    pub(crate) fn has_deleted_unknown(&self) -> bool {
+        self.deleted_unknown
+    }
+
+    pub(crate) fn insert(&mut self, op_id: IdFull, pos: usize, content: RichtextChunk) {
+        self.insert_with(op_id, pos, content.len(), |skip| {
+            if skip == 0 {
+                content
+            } else {
+                content.slice(skip..)
+            }
+        });
+    }
+
+    /// [`Self::insert`] for an op of `len` atoms whose content is built by
+    /// `content(skip)` for the part after its first `skip` atoms, which the
+    /// tracker has not applied yet. `content` is not called when the whole op
+    /// was applied. A caller that records the content elsewhere (the diff
+    /// calculators' text and value tables) then records each atom once,
+    /// however often a checkout replays the op.
+    pub(crate) fn insert_with(
+        &mut self,
+        mut op_id: IdFull,
+        mut pos: usize,
+        len: usize,
+        content: impl FnOnce(usize) -> RichtextChunk,
+    ) {
+        let mut skip = 0;
+        if let ControlFlow::Break(_) = self.skip_applied(op_id.id(), len, |applied_counter_end| {
+            skip = (applied_counter_end - op_id.counter) as usize;
+        }) {
             return;
         }
 
-        // {
-        //     tracing::span!(tracing::Level::INFO, "before insert {} pos={}", op_id, pos);
-        //     debug_log::debug_dbg!(&self);
-        // }
+        op_id.lamport += skip as Lamport;
+        op_id.counter += skip as Counter;
+        pos += skip;
+        let content = content(skip);
+        debug_assert_eq!(content.len(), len - skip);
         self._insert(pos, content, op_id);
     }
 
@@ -176,7 +198,12 @@ impl Tracker {
             }
             _ => {
                 let mut updates = Vec::with_capacity(split.len());
+                let mut seen = FxHashSet::default();
                 for &new_leaf_idx in split {
+                    // The rope reports a leaf once per update that touched it; updating it once is enough.
+                    if !seen.insert(new_leaf_idx) {
+                        continue;
+                    }
                     let leaf = self.rope.tree().get_elem(new_leaf_idx).unwrap();
                     updates.push((leaf.id_span(), new_leaf_idx));
                 }
@@ -229,15 +256,19 @@ impl Tracker {
 
     fn _delete(&mut self, target_start_id: ID, pos: usize, len: usize, reverse: bool, op_id: ID) {
         let mut ans = Vec::new();
+        let mut deleted_unknown = false;
         let split = self
             .rope
             .delete(target_start_id, pos, len, reverse, &mut |span| {
+                deleted_unknown |= span.id.peer == UNKNOWN_PEER_ID;
                 let mut id_span = span.id_span();
                 if reverse {
                     id_span.reverse();
                 }
                 ans.push(id_span);
             });
+
+        self.deleted_unknown |= deleted_unknown;
 
         let mut cur_id = op_id;
         for id_span in ans {
@@ -314,6 +345,8 @@ impl Tracker {
             debug_assert_eq!(s.rle_len(), 1);
             fake_delete_id = Some(s.id.id());
         });
+
+        self.deleted_unknown |= fake_delete_id.is_some_and(|id| id.peer == UNKNOWN_PEER_ID);
 
         for s in split {
             self.update_insert_by_split(&s.arr);
@@ -734,6 +767,27 @@ mod test {
         let v = vv!(1 => 2, 2 => 2);
         t.checkout(&v);
         assert_eq!(&t.applied_vv, &v);
+        assert_eq!(t.rope.len(), 4);
+    }
+
+    /// A re-replayed op whose prefix the tracker has gets content built only
+    /// for the rest; a fully applied one gets none built.
+    #[test]
+    fn insert_with_builds_content_only_for_the_unapplied_suffix() {
+        let mut t = Tracker::new();
+        t.insert(IdFull::new(1, 0, 0), 0, RichtextChunk::new_text(0..2));
+
+        let mut skipped = None;
+        t.insert_with(IdFull::new(1, 0, 0), 0, 4, |skip| {
+            skipped = Some(skip);
+            RichtextChunk::new_text(10..12)
+        });
+        assert_eq!(skipped, Some(2));
+        assert_eq!(t.rope.len(), 4);
+
+        t.insert_with(IdFull::new(1, 0, 0), 0, 4, |_| {
+            panic!("a fully applied op must not build content")
+        });
         assert_eq!(t.rope.len(), 4);
     }
 

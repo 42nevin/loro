@@ -87,7 +87,10 @@ pub struct BTree<B: BTreeTrait, M: StorageMode<B> = Owned> {
 }
 
 impl<Elem: Clone, B: BTreeTrait<Elem = Elem>, M: StorageMode<B>> Clone for BTree<B, M>
-where M::Internal: Clone, M::Leaves: Clone {
+where
+    M::Internal: Clone,
+    M::Leaves: Clone,
+{
     fn clone(&self) -> Self {
         Self {
             in_nodes: self.in_nodes.clone(),
@@ -308,7 +311,9 @@ impl SplittedLeaves {
     }
 }
 
-impl<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem, Cache = Cache>, M: StorageMode<B>> Debug for BTree<B, M> {
+impl<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem, Cache = Cache>, M: StorageMode<B>> Debug
+    for BTree<B, M>
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         fn fmt_node<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem>, M: StorageMode<B>>(
             tree: &BTree<B, M>,
@@ -492,11 +497,15 @@ struct LackInfo {
 }
 
 impl<B: BTreeTrait> BTree<B> {
-    pub fn new() -> Self { Self::new_in_mode() }
+    pub fn new() -> Self {
+        Self::new_in_mode()
+    }
 }
 
 impl<B: CowBTreeTrait> BTree<B, storage::Cow> {
-    pub fn new_cow() -> Self { Self::new_in_mode() }
+    pub fn new_cow() -> Self {
+        Self::new_in_mode()
+    }
 }
 
 impl<B: BTreeTrait, M: StorageMode<B>> BTree<B, M> {
@@ -622,7 +631,11 @@ impl<B: BTreeTrait, M: StorageMode<B>> BTree<B, M> {
             .iter()
             .position(|x| x.arena.unwrap() == pos.leaf.0)
             .unwrap();
-        let left_neighbour = if leaf_slot == 0 {
+        // A nonzero offset leaves this leaf immediately before the insertion,
+        // including when it is split into left and right halves below.
+        let left_neighbour = if pos.offset > 0 {
+            Some(pos.leaf)
+        } else if leaf_slot == 0 {
             None
         } else {
             Some(parent.children[leaf_slot - 1].arena.unwrap().into())
@@ -765,7 +778,12 @@ impl<B: BTreeTrait, M: StorageMode<B>> BTree<B, M> {
             inserted = i;
         }
 
-        let mut pos = new_pos.unwrap_or(cursor);
+        // At the end of the tree, merging a batch prefix may have extended
+        // the original leaf. Insert the remaining items after that prefix.
+        let mut pos = new_pos.unwrap_or_else(|| Cursor {
+            offset: self.leaf_nodes.get(cursor.leaf.0).unwrap().elem.rle_len(),
+            ..cursor
+        });
         // TODO: PERF this can be optimized further
         for item in data.drain(inserted..).rev() {
             let (p, _) = self.insert_by_path(pos, item);
@@ -1637,7 +1655,10 @@ impl<B: BTreeTrait, M: StorageMode<B>> BTree<B, M> {
         iter::Drain::new(self, Some(range.start), Some(range.end))
     }
 
-    pub fn drain_by_query<Q: Query<B>>(&mut self, range: Range<Q::QueryArg>) -> iter::Drain<'_, B, M> {
+    pub fn drain_by_query<Q: Query<B>>(
+        &mut self,
+        range: Range<Q::QueryArg>,
+    ) -> iter::Drain<'_, B, M> {
         let start = self.query::<Q>(&range.start);
         let end = self.query::<Q>(&range.end);
         iter::Drain::new(self, start, end)

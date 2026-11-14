@@ -71,10 +71,19 @@ fn undo_of_deleting_a_list_holding_unknown_fails_without_changes() {
     assert_eq!(state(&doc).0, serde_json::json!({"m": {}, "t": "ab"}));
     // The mixed step would recreate U: rejected as a whole and dropped
     let before = state(&doc);
+    let redo_before = undo.redo_count();
+    let events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let captured = events.clone();
+    let _sub = doc.subscribe_root(std::sync::Arc::new(move |_| {
+        captured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
     let err = undo.undo().unwrap_err();
     assert!(is_unknown_err(&err), "{err:?}");
     assert_eq!(state(&doc), before);
     assert_eq!(undo.undo_count(), 1);
+    assert_eq!(undo.redo_count(), redo_before);
+    assert_eq!(doc.get_pending_txn_len(), 0);
+    assert_eq!(events.load(std::sync::atomic::Ordering::Relaxed), 0);
     // The next undo undoes the step before it, not two steps at once; the
     // text edit of the dropped step stays
     assert!(undo.undo().unwrap());
@@ -542,7 +551,9 @@ fn write_wasm_fixture() {
 #[test]
 fn wasm_fixture_is_up_to_date() {
     assert_eq!(
-        std::fs::read_to_string(WASM_FIXTURE).unwrap(),
+        std::fs::read_to_string(WASM_FIXTURE)
+            .unwrap()
+            .replace("\r\n", "\n"),
         wasm_fixture(),
         "run the ignored `write_wasm_fixture` test"
     );
@@ -751,10 +762,10 @@ fn undo_after_a_rejected_step_with_remote_edits() {
     assert_eq!(t.to_string(), "23R");
 }
 
-/// Redo mirrors undo: a rejected redo step (its U was deleted remotely) must
-/// not make the next redo miss its edit. Used to leave "a" instead of "ac".
+/// Redoing a move of a remotely deleted U must leave it deleted while restoring
+/// the same step's text edit, and keep subsequent redo steps correctly rebased.
 #[test]
-fn redo_after_a_rejected_redo_step() {
+fn redo_move_of_deleted_unknown_does_not_recreate_it() {
     let doc = forge(|doc| {
         let ml = doc.get_movable_list("ml");
         edited_counter(ml.push_container(counter()).unwrap());
@@ -787,9 +798,17 @@ fn redo_after_a_rejected_redo_step() {
 
     assert!(undo.redo().unwrap());
     assert_eq!(t.to_string(), "a");
-    assert_rejected_atomically(&doc, |_| undo.redo());
+    // Identity-aware move undo/redo leaves a remotely deleted element absent.
+    // It no longer tries to recreate U from the positional insert, so the text
+    // edit in this same step can be redone without creating an unknown child.
     assert!(undo.redo().unwrap());
-    assert_eq!(t.to_string(), "ac");
+    assert_eq!(t.to_string(), "ab");
+    assert_eq!(
+        loro::ToJson::to_json_value(&doc.get_movable_list("ml").get_value()),
+        serde_json::json!(["x", "y"])
+    );
+    assert!(undo.redo().unwrap());
+    assert_eq!(t.to_string(), "abc");
 }
 
 // Reproductions from the third review of #1142.
@@ -1033,4 +1052,43 @@ fn undo_after_a_rejected_move_matches_a_remote_move() {
             .collect()
     };
     assert_eq!(undo_all(true), undo_all(false));
+}
+
+// #1255: moving a child's edits before marker deletion must also move the
+// unknown-container preflight; it must reject rather than skip this insertion.
+#[test]
+fn mergeable_removal_checks_descendant_unknown_creation_before_hiding() {
+    for nested_normal in [false, true] {
+        let doc = forge(|doc| {
+            let parent = doc.get_map("m").ensure_mergeable_map("child").unwrap();
+            let parent = if nested_normal {
+                parent.insert_container("normal", LoroMap::new()).unwrap()
+            } else {
+                parent
+            };
+            edited_counter(parent.insert_container("u", counter()).unwrap());
+        });
+        let root = doc.get_map("m");
+        let parent = root.ensure_mergeable_map("child").unwrap();
+        let parent = if nested_normal {
+            doc.get_map(match parent.get("normal").unwrap() {
+                loro::ValueOrContainer::Container(c) => c.id(),
+                _ => unreachable!(),
+            })
+        } else {
+            parent
+        };
+        let before = doc.state_frontiers();
+        parent.delete("u").unwrap();
+        doc.commit();
+        let restore = doc.diff(&doc.state_frontiers(), &before).unwrap();
+        let mut edits = vec![(
+            root.id(),
+            Diff::Map(MapDelta {
+                updated: [(Cow::Borrowed("child"), None)].into_iter().collect(),
+            }),
+        )];
+        edits.extend(restore.iter().map(|(id, edit)| (id.clone(), edit.clone())));
+        assert_rejected_atomically(&doc, |d| d.apply_diff(batch(edits)));
+    }
 }

@@ -76,19 +76,21 @@ use loro_common::{
 };
 use rle::HasLength;
 use serde::{Deserialize, Serialize};
-use serde_columnar::{columnar, AnyRleDecoder, DeltaOfDeltaDecoder, Itertools};
+use serde_columnar::{columnar, AnyRleDecoder, Itertools};
 use tracing::info;
 
-use super::block_meta_encode::decode_changes_header;
+use super::block_meta_encode::{decode_changes_header, decode_delta_of_delta};
 use crate::arena::SharedArena;
 use crate::change::{Change, Timestamp};
+use crate::container::list::list_op::InnerListOp;
 use crate::container::tree::tree_op;
 use crate::encoding::arena::{ContainerArena, PositionArena};
 use crate::encoding::value_register::ValueRegister;
 use crate::encoding::{
-    self, decode_op, encode_op, get_op_prop, EncodedDeleteStartId, IterableEncodedDeleteStartId,
+    self, decode_op, encode_op, get_op_prop, DecodedBlockBuffers, EncodedDeleteStartId,
+    IterableEncodedDeleteStartId,
 };
-use crate::op::Op;
+use crate::op::{InnerContent, Op};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct EncodedBlock<'a> {
@@ -181,13 +183,7 @@ pub fn encode_block(block: &[Change], arena: &SharedArena) -> Vec<u8> {
             let cid = arena.get_container_id(op.container).unwrap();
             let cidx = registers.cid_register.register(&cid);
             let prop = get_op_prop(op, &mut registers);
-            let value_kind = encode_op(
-                op,
-                arena,
-                &mut del_starts,
-                &mut value_writer,
-                &mut registers,
-            );
+            let value_kind = encode_op(op, &mut del_starts, &mut value_writer, &mut registers);
             encoded_ops.push(EncodedOp {
                 container_index: cidx as u32,
                 prop,
@@ -287,8 +283,10 @@ fn encode_keys(keys: Vec<loro_common::InternalString>) -> Vec<u8> {
 fn decode_keys(mut bytes: &[u8]) -> LoroResult<Vec<InternalString>> {
     let mut keys = Vec::new();
     while !bytes.is_empty() {
-        let len = leb128::read::unsigned(&mut bytes)
-            .map_err(|_| LoroError::DecodeDataCorruptionError)? as usize;
+        let len = usize::try_from(
+            leb128::read::unsigned(&mut bytes).map_err(|_| LoroError::DecodeDataCorruptionError)?,
+        )
+        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
         if bytes.len() < len {
             return Err(LoroError::DecodeDataCorruptionError);
         }
@@ -423,8 +421,8 @@ fn decode_header_from_doc(doc: &EncodedBlock) -> Result<ChangesBlockHeader, Loro
     let ans: ChangesBlockHeader = decode_changes_header(
         header,
         *n_changes as usize,
-        *counter_start as Counter,
-        *counter_len as Counter,
+        Counter::try_from(*counter_start).map_err(|_| LoroError::DecodeDataCorruptionError)?,
+        Counter::try_from(*counter_len).map_err(|_| LoroError::DecodeDataCorruptionError)?,
         *lamport_start,
         *lamport_len,
     )?;
@@ -492,19 +490,37 @@ pub fn decode_block_range(
 ) -> LoroResult<((Counter, Counter), (Lamport, Lamport))> {
     let counter_start = leb128::read::unsigned(&mut bytes).map_err(|e| {
         LoroError::DecodeError(format!("Failed to read counter start: {e}").into_boxed_str())
-    })? as Counter;
+    })?;
+    let counter_start =
+        Counter::try_from(counter_start).map_err(|_| LoroError::DecodeDataCorruptionError)?;
     let counter_len = leb128::read::unsigned(&mut bytes).map_err(|e| {
         LoroError::DecodeError(format!("Failed to read counter length: {e}").into_boxed_str())
-    })? as Counter;
+    })?;
+    let counter_len =
+        Counter::try_from(counter_len).map_err(|_| LoroError::DecodeDataCorruptionError)?;
     let lamport_start = leb128::read::unsigned(&mut bytes).map_err(|e| {
         LoroError::DecodeError(format!("Failed to read lamport start: {e}").into_boxed_str())
-    })? as Lamport;
+    })?;
+    let lamport_start =
+        Lamport::try_from(lamport_start).map_err(|_| LoroError::DecodeDataCorruptionError)?;
     let lamport_len = leb128::read::unsigned(&mut bytes).map_err(|e| {
         LoroError::DecodeError(format!("Failed to read lamport length: {e}").into_boxed_str())
-    })? as Lamport;
+    })?;
+    let lamport_len =
+        Lamport::try_from(lamport_len).map_err(|_| LoroError::DecodeDataCorruptionError)?;
     Ok((
-        (counter_start, counter_start + counter_len),
-        (lamport_start, lamport_start + lamport_len),
+        (
+            counter_start,
+            counter_start
+                .checked_add(counter_len)
+                .ok_or(LoroError::DecodeDataCorruptionError)?,
+        ),
+        (
+            lamport_start,
+            lamport_start
+                .checked_add(lamport_len)
+                .ok_or(LoroError::DecodeDataCorruptionError)?,
+        ),
     ))
 }
 
@@ -550,6 +566,70 @@ pub fn decode_cids(
     Ok(header)
 }
 
+/// Visit a Text-insert-only block without building changes or allocating arena
+/// strings. Other op kinds use the general decoder and semantic comparison.
+/// Timestamps/messages are intentionally irrelevant to known-history equality.
+pub(super) fn visit_text_insert_block(
+    bytes: &[u8],
+    mut on_insert: impl FnMut(Counter, &ContainerID, u32, &str, u32, &Frontiers) -> LoroResult<()>,
+) -> LoroResult<bool> {
+    use crate::encoding::value::{ValueKind, ValueReader};
+    let doc: EncodedBlock<'_> =
+        postcard::from_bytes(bytes).map_err(|_| LoroError::DecodeDataCorruptionError)?;
+    let header = decode_cids(bytes, None)?;
+    let cids = header.cids.as_ref().unwrap();
+    let mut reader = ValueReader::new(&doc.values);
+    let ops = serde_columnar::iter_from_bytes::<EncodedOps>(&doc.ops)?.ops;
+    let mut counter = header.counter;
+    let mut change_index = 0;
+    for op in ops {
+        let op = op?;
+        let cid = cids
+            .get(op.container_index as usize)
+            .ok_or(LoroError::DecodeDataCorruptionError)?;
+        if cid.container_type() != loro_common::ContainerType::Text
+            || op.value_type != ValueKind::Str.to_u8()
+        {
+            return Ok(false);
+        }
+        let text = reader.read_str()?;
+        if text.chars().count() != op.len as usize {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+        let implicit_deps = Frontiers::from_id(ID::new(
+            header.peer,
+            counter
+                .checked_sub(1)
+                .ok_or(LoroError::DecodeDataCorruptionError)?,
+        ));
+        let deps = if header.counters.get(change_index) == Some(&counter) {
+            header
+                .deps_groups
+                .get(change_index)
+                .ok_or(LoroError::DecodeDataCorruptionError)?
+        } else {
+            &implicit_deps
+        };
+        on_insert(counter, cid, op.prop as u32, text, op.len, deps)?;
+        counter = counter
+            .checked_add(op.len as Counter)
+            .ok_or(LoroError::DecodeDataCorruptionError)?;
+        if header.counters.get(change_index + 1) == Some(&counter) {
+            change_index += 1;
+        } else if header
+            .counters
+            .get(change_index + 1)
+            .is_none_or(|&end| counter > end)
+        {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+    }
+    if Some(&counter) != header.counters.last() {
+        return Err(LoroError::DecodeDataCorruptionError);
+    }
+    Ok(true)
+}
+
 // MARK: decode_block
 pub fn decode_block(
     m_bytes: &[u8],
@@ -578,12 +658,13 @@ pub fn decode_block(
         ..
     } = doc;
     let n_changes = n_changes as usize;
+    // A cached header must never allow the count in the bytes to bypass the
+    // header's byte-derived bound before decoding metadata columns.
+    if n_changes != header.n_changes || n_changes == 0 || n_changes - 1 > doc.header.len() {
+        return Err(LoroError::DecodeDataCorruptionError);
+    }
     let mut changes = Vec::with_capacity(n_changes);
-    let timestamp_decoder = DeltaOfDeltaDecoder::<i64>::new(&change_meta)
-        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let (timestamps, bytes) = timestamp_decoder
-        .take_n_finalize(n_changes)
-        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
+    let (timestamps, bytes) = decode_delta_of_delta::<i64>(&change_meta, n_changes)?;
     let commit_msg_len_decoder = AnyRleDecoder::<u32>::new(bytes);
     let (commit_msg_lens, commit_msgs) = commit_msg_len_decoder
         .take_n_finalize(n_changes)
@@ -608,6 +689,8 @@ pub fn decode_block(
         ));
     }
     let cids = header.cids.as_deref().expect("decoded container IDs");
+    // Text values are substrings of `values`, so its length bounds the text.
+    let mut buffers = DecodedBlockBuffers::new(values.len());
     let mut value_reader = ValueReader::new(&values);
     let encoded_ops_iters = serde_columnar::iter_from_bytes::<EncodedOps>(&ops)?;
     let op_iter = encoded_ops_iters.ops;
@@ -676,6 +759,9 @@ pub fn decode_block(
     let mut counter = first_counter as Counter;
     let mut change_index = 0;
     let peer = header.peer;
+    // Ops are pushed into their changes, which merges them, only after
+    // `buffers.finish` has filled their list values.
+    let mut decoded_ops: Vec<(usize, Op)> = Vec::new();
     for op in op_iter {
         let EncodedOp {
             container_index,
@@ -697,7 +783,7 @@ pub fn decode_block(
             cid,
             value,
             &mut del_iter,
-            shared_arena,
+            &mut buffers,
             &decode_arena,
             &positions,
             prop,
@@ -711,11 +797,10 @@ pub fn decode_block(
             content,
         };
 
-        changes
-            .get_mut(change_index)
-            .ok_or(LoroError::DecodeDataCorruptionError)?
-            .ops
-            .push(op);
+        if change_index >= changes.len() {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+        decoded_ops.push((change_index, op));
         counter = counter
             .checked_add(len as Counter)
             .ok_or(LoroError::DecodeDataCorruptionError)?;
@@ -726,6 +811,21 @@ pub fn decode_block(
         if counter >= *next_counter {
             change_index += 1;
         }
+    }
+    buffers.finish(
+        decoded_ops
+            .iter_mut()
+            .filter_map(|(_, op)| match &mut op.content {
+                InnerContent::List(InnerListOp::Insert { slice, .. }) => Some(slice),
+                _ => None,
+            }),
+    );
+    for (change_index, op) in decoded_ops {
+        changes[change_index].ops.push(op);
+    }
+    // Parsed blocks stay in memory, so the growth slack of these vectors would too.
+    for change in changes.iter_mut() {
+        change.ops.vec_mut().shrink_to_fit();
     }
     Ok(changes)
 }
@@ -740,6 +840,155 @@ mod test {
     use crate::{cursor::PosType, delta::DeltaValue, loro::ExportMode, LoroDoc};
 
     use super::*;
+
+    #[test]
+    fn cached_header_does_not_trust_modified_metadata_count() {
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        source.get_text("text").insert_unicode(0, "x").unwrap();
+        source.commit_then_renew();
+        let oplog = source.oplog().lock();
+        let change = oplog.change_store().get_change(ID::new(1, 0)).unwrap();
+        let bytes = encode_block(std::slice::from_ref(&*change), &oplog.arena);
+        let mut header = decode_header(&bytes).unwrap();
+        let mut block: EncodedBlock<'_> = postcard::from_bytes(&bytes).unwrap();
+        block.n_changes = u32::MAX;
+        let damaged = postcard::to_allocvec(&block).unwrap();
+        assert!(decode_block(&damaged, &SharedArena::new(), Some(&mut header)).is_err());
+        assert!(decode_header(&damaged).is_err());
+    }
+
+    #[test]
+    fn damaged_header_and_metadata_columns_return_without_panicking() {
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        source.get_text("text").insert_unicode(0, "a").unwrap();
+        source.commit_then_renew();
+        source.get_text("text").insert_unicode(1, "b").unwrap();
+        source.commit_then_renew();
+        let oplog = source.oplog().lock();
+        let changes: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|counter| {
+                (*oplog
+                    .change_store()
+                    .get_change(ID::new(1, counter))
+                    .unwrap())
+                .clone()
+            })
+            .collect();
+        let bytes = encode_block(&changes, &oplog.arena);
+        for metadata in [false, true] {
+            let block: EncodedBlock<'_> = postcard::from_bytes(&bytes).unwrap();
+            let column = if metadata {
+                &block.change_meta
+            } else {
+                &block.header
+            };
+            for end in 0..column.len() {
+                let mut damaged: EncodedBlock<'_> = postcard::from_bytes(&bytes).unwrap();
+                if metadata {
+                    damaged.change_meta = column[..end].into();
+                } else {
+                    damaged.header = column[..end].into();
+                }
+                let damaged = postcard::to_allocvec(&damaged).unwrap();
+                assert!(decode_block(&damaged, &SharedArena::new(), None).is_err());
+            }
+            for index in 0..column.len() {
+                for value in [0, 1, 0x7f, 0x80, 0xff] {
+                    let mut mutated = column.to_vec();
+                    mutated[index] = value;
+                    let mut damaged: EncodedBlock<'_> = postcard::from_bytes(&bytes).unwrap();
+                    if metadata {
+                        damaged.change_meta = mutated.into();
+                    } else {
+                        damaged.header = mutated.into();
+                    }
+                    let damaged = postcard::to_allocvec(&damaged).unwrap();
+                    // Some mutations remain valid; neither outcome may panic.
+                    let _ = decode_block(&damaged, &SharedArena::new(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_changes_keep_no_spare_op_capacity() {
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let text = doc.get_text("text");
+        // Each insert lands before the previous one, so no two of them merge into one op.
+        for _ in 0..9 {
+            text.insert(0, "x", PosType::Unicode).unwrap();
+        }
+        doc.commit_then_renew();
+        let changes = doc.oplog().lock().change_store().get_change(ID::new(1, 0));
+        let change = changes.unwrap();
+        let bytes = encode_block(std::slice::from_ref(&*change), &doc.oplog().lock().arena);
+
+        let decoded = decode_block(&bytes, &SharedArena::new(), None).unwrap();
+
+        let ops = decoded[0].ops.vec();
+        assert_eq!(ops.len(), 9);
+        assert_eq!(ops.capacity(), ops.len());
+    }
+
+    #[test]
+    fn block_range_rejects_overflow_instead_of_panicking_on_external_bytes() {
+        for fields in [
+            [u64::MAX, 0, 0, 0],
+            [Counter::MAX as u64, 1, 0, 0],
+            [0, u64::MAX, 0, 0],
+            [0, 0, Lamport::MAX as u64, 1],
+        ] {
+            let mut bytes = Vec::new();
+            for field in fields {
+                leb128::write::unsigned(&mut bytes, field).unwrap();
+            }
+            assert!(decode_block_range(&bytes).is_err());
+        }
+    }
+
+    /// Blocks written by older versions or by loro.js can hold adjacent list
+    /// inserts that the current rules merge while decoding. A one-value insert
+    /// followed by a larger one used to merge with a slice whose values were not
+    /// decoded yet, and panicked (loro-dev/loro#1197 CI, loro.js differential).
+    #[test]
+    fn decode_block_with_unmerged_adjacent_list_inserts() {
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        doc.get_list("list").insert(0, "a").unwrap();
+        doc.commit_then_renew();
+
+        let oplog = doc.oplog.lock();
+        let mut changes = Vec::new();
+        oplog
+            .change_store()
+            .visit_all_changes(&mut |change| changes.push(change.clone()));
+        assert_eq!(changes.len(), 1);
+        let mut change = changes.pop().unwrap();
+        let first = change.ops.vec()[0].clone();
+        let mut second = first.clone();
+        second.counter = 1;
+        second.content = InnerContent::List(InnerListOp::Insert {
+            slice: crate::op::ValueSlice::new(vec!["b".into(), "c".into()]),
+            pos: 1,
+        });
+        // Bypass `RleVec::push`, which would merge the two ops.
+        change.ops.vec_mut().push(second);
+        let bytes = encode_block(&[change], &oplog.arena);
+
+        let decoded = decode_block(&bytes, &oplog.arena, None).unwrap();
+        let mut values = Vec::new();
+        for op in decoded[0].ops.iter() {
+            let InnerContent::List(InnerListOp::Insert { slice, .. }) = &op.content else {
+                unreachable!()
+            };
+            values.extend_from_slice(slice.as_slice());
+        }
+        assert_eq!(values, vec!["a".into(), "b".into(), "c".into()]);
+    }
 
     #[test]
     fn decode_block_rejects_corrupt_payload_without_panic() {
@@ -765,8 +1014,131 @@ mod test {
     }
 
     #[test]
+    fn cold_text_reader_errors_fall_back_without_recording_parse_failures() {
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        doc.set_change_merge_interval(-1);
+        doc.get_text("t").insert_unicode(0, "ab").unwrap();
+        doc.commit_then_renew();
+        doc.get_text("t").insert_unicode(2, "c").unwrap();
+        doc.commit_then_renew();
+        let oplog = doc.oplog.lock();
+        let mut changes = Vec::new();
+        oplog
+            .change_store()
+            .visit_all_changes(&mut |change| changes.push(change.clone()));
+        assert_eq!(changes.len(), 2);
+        let block_bytes = encode_block(&changes, &oplog.arena);
+
+        for crosses_change_boundary in [false, true] {
+            let mut encoded: EncodedBlock = postcard::from_bytes(&block_bytes).unwrap();
+            if crosses_change_boundary {
+                // The header starts with a peer count, peer IDs, then the first
+                // change's atom length. Move its end from counter 2 to counter 1
+                // while keeping the two-character insert and total range intact.
+                let mut header = encoded.header.as_ref();
+                let peers = leb128::read::unsigned(&mut header).unwrap() as usize;
+                let length_offset = encoded.header.len() - header.len() + peers * 8;
+                assert_eq!(encoded.header[length_offset], 2);
+                encoded.header.to_mut()[length_offset] = 1;
+            } else {
+                // decode_block uses the actual string length for the text op,
+                // while the cold reader requires it to equal the encoded length.
+                let mut ops: EncodedOps = serde_columnar::from_bytes(&encoded.ops).unwrap();
+                ops.ops[0].len = 1;
+                encoded.ops = Cow::Owned(serde_columnar::to_vec(&ops).unwrap());
+            }
+            let bytes = postcard::to_allocvec(&encoded).unwrap();
+            assert!(visit_text_insert_block(&bytes, |_, _, _, _, _, _| Ok(())).is_err());
+            assert!(decode_block(&bytes, &SharedArena::new(), None).is_ok());
+
+            let store = crate::oplog::ChangeStore::new_for_test();
+            let id = ID::new(1, 0);
+            store
+                .external_kv
+                .lock()
+                .set(&id.to_bytes(), bytes.clone().into());
+            let mut visits = 0;
+            assert!(!store
+                .check_text_insert_block(&bytes, |_, _, _, _, _, _| {
+                    visits += 1;
+                    // Even a mismatch before a later reader error must fall back.
+                    Err(LoroError::UsedOpID { id })
+                })
+                .unwrap());
+            if crosses_change_boundary {
+                assert_eq!(visits, 1);
+            }
+            assert!(store.corrupt_block_error().is_ok());
+            assert!(store.get_change(id).is_some());
+            assert!(store.corrupt_block_error().is_ok());
+        }
+    }
+
+    /// A list insert with several values and an out-of-range position must be
+    /// rejected. The error message formats the op, which read its values before
+    /// the block's value buffer was filled, and panicked under the op log lock
+    /// (loro-dev/loro#1197 review).
+    #[test]
+    fn invalid_position_of_multi_value_list_insert_is_rejected() {
+        for kind in [ContainerType::List, ContainerType::MovableList] {
+            let value_arena = ValueDecodeArena {
+                peers: &[1],
+                keys: &[],
+            };
+            let result = decode_op(
+                &ContainerID::new_root("list", kind),
+                Value::LoroValue(vec![1_i64, 2].into()),
+                &mut std::iter::empty(),
+                &mut DecodedBlockBuffers::new(0),
+                &value_arena,
+                &[],
+                -1,
+                ID::new(1, 0),
+            );
+            assert!(matches!(result, Err(LoroError::DecodeError(_))));
+        }
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let list = doc.get_list("list");
+        list.push(1).unwrap();
+        list.push(2).unwrap();
+        doc.commit_then_renew();
+        let block = {
+            let oplog = doc.oplog.lock();
+            let mut changes = Vec::new();
+            oplog
+                .change_store()
+                .visit_all_changes(&mut |change| changes.push(change.clone()));
+            let InnerContent::List(InnerListOp::Insert { slice, pos }) =
+                &mut changes[0].ops.vec_mut()[0].content
+            else {
+                unreachable!()
+            };
+            assert_eq!(slice.len(), 2);
+            *pos = usize::MAX;
+            encode_block(&changes, &oplog.arena)
+        };
+        let update = encoding::encode_with(encoding::EncodeMode::FastUpdates, &mut |ans| {
+            leb128::write::unsigned(ans, block.len() as u64).unwrap();
+            ans.extend_from_slice(&block);
+            Ok(())
+        })
+        .unwrap();
+
+        let target = LoroDoc::new_auto_commit();
+        assert!(target.import(&update).is_err());
+        target.get_list("list").push(3).unwrap();
+        target.commit_then_renew();
+        assert_eq!(
+            crate::ToJson::to_json(&target.get_deep_value()),
+            r#"{"list":[3]}"#
+        );
+    }
+
+    #[test]
     fn tree_move_payload_is_rejected_without_panic() {
-        let arena = SharedArena::new();
         let value_arena = ValueDecodeArena {
             peers: &[1],
             keys: &[],
@@ -788,7 +1160,7 @@ mod test {
                 &cid,
                 value,
                 &mut deletes,
-                &arena,
+                &mut DecodedBlockBuffers::new(0),
                 &value_arena,
                 &[],
                 0,
@@ -842,7 +1214,9 @@ mod test {
         println!("Snapshot bytes {:?}", dev_utils::ByteSize(bytes.length()));
         // assert!(bytes.len() < 30);
 
-        let json = doc.export_json_updates(&Default::default(), &doc.oplog_vv(), true);
+        let json = doc
+            .export_json_updates(&Default::default(), &doc.oplog_vv(), true)
+            .unwrap();
         let json_string = serde_json::to_string(&json.changes).unwrap();
         println!(
             "JSON string bytes {:?}",

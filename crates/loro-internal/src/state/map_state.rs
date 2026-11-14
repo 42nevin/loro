@@ -484,7 +484,7 @@ mod snapshot {
     use std::collections::BTreeMap;
 
     use loro_common::{InternalString, LoroValue};
-    use rustc_hash::{FxHashMap, FxHashSet};
+    use rustc_hash::FxHashSet;
     use serde_columnar::Itertools;
 
     use crate::{
@@ -506,7 +506,7 @@ mod snapshot {
             // 3. Groups of (leb128 peer_idx, leb128 lamport), each has a respective map entry
             //    from either 1 or 2 when they all sorted by the key strings
             let value = self.get_value().into_map().unwrap();
-            postcard::to_io(&*value, &mut w).unwrap();
+            crate::state::value_decode::encode_map(&value, &mut w).unwrap();
 
             let keys_with_none_value = self
                 .map
@@ -534,13 +534,7 @@ mod snapshot {
         }
 
         fn decode_value(bytes: &[u8]) -> loro_common::LoroResult<(loro_common::LoroValue, &[u8])> {
-            let (value, bytes) = postcard::take_from_bytes::<FxHashMap<String, LoroValue>>(bytes)
-                .map_err(|_| {
-                loro_common::LoroError::DecodeError(
-                    "Decode map value failed".to_string().into_boxed_str(),
-                )
-            })?;
-            Ok((LoroValue::Map(value.into()), bytes))
+            crate::state::value_decode::decode_collection(bytes, true)
         }
 
         fn decode_snapshot_fast(
@@ -621,13 +615,7 @@ mod snapshot {
         pub(crate) fn decode_value_as_btree_map(
             bytes: &[u8],
         ) -> loro_common::LoroResult<(BTreeMap<String, LoroValue>, &[u8])> {
-            let (value, bytes) = postcard::take_from_bytes::<BTreeMap<String, LoroValue>>(bytes)
-                .map_err(|_| {
-                    loro_common::LoroError::DecodeError(
-                        "Decode map value failed".to_string().into_boxed_str(),
-                    )
-                })?;
-            Ok((value, bytes))
+            crate::state::value_decode::decode_btree_map(bytes)
         }
     }
 

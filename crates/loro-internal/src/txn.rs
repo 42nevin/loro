@@ -12,6 +12,7 @@ use rle::{HasLength, Mergable, RleVec, Sliceable};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+use crate::utils::subscription::DeferredPanic;
 use crate::{
     change::{Change, Lamport, Timestamp},
     container::{
@@ -57,7 +58,29 @@ impl crate::LoroDoc {
     ///
     /// The origin will be propagated to the events.
     /// There can only be one active transaction at a time for a [LoroDoc].
+    ///
+    /// It waits for the doc's transaction lock, like every import and auto-commit
+    /// transaction: a transaction must not start while an import runs, including
+    /// between the blobs of an [`LoroDoc::import_batch`]. See
+    /// `context/import-peer-id-reuse.md`.
+    ///
+    /// Called back on a thread that holds the lock, as in an event or pre-commit
+    /// callback, it returns [`LoroError::DuplicatedTransactionError`]: a transaction
+    /// or an import is running there.
     pub fn txn_with_origin(&self, origin: &str) -> Result<Transaction, LoroError> {
+        if self.txn.is_held_by_current_thread() {
+            return Err(LoroError::DuplicatedTransactionError);
+        }
+        let _guard = self.txn.lock();
+        self.txn_with_origin_under_lock(origin)
+    }
+
+    /// [`Self::txn_with_origin`] for a caller that holds the doc's transaction lock.
+    pub(crate) fn txn_under_lock(&self) -> Result<Transaction, LoroError> {
+        self.txn_with_origin_under_lock("")
+    }
+
+    fn txn_with_origin_under_lock(&self, origin: &str) -> Result<Transaction, LoroError> {
         if !self.can_edit() {
             return Err(LoroError::TransactionError(
                 String::from("LoroDoc is in readonly detached mode. To make it writable in detached mode, call `set_detached_editing(true)`.").into_boxed_str(),
@@ -72,20 +95,22 @@ impl crate::LoroDoc {
             let mut state = state.lock();
             let events = state.take_events();
             drop(state);
+            // A panicking subscriber must not drop the other events, nor the
+            // local update of this commit, which apps send to their peers.
+            let mut panic = DeferredPanic::default();
             for event in events {
-                obs.emit(event);
+                panic.run(|| obs.emit(event));
             }
 
-            if id_span.atom_len() == 0 {
-                return;
-            }
-
-            if let Some(local_update_subs) = local_update_subs_weak.upgrade() {
-                if !local_update_subs.inner().is_empty() {
-                    let bytes = { export_fast_updates_in_range(&oplog.lock(), &[id_span]) };
-                    local_update_subs.emit(&(), bytes);
+            if id_span.atom_len() != 0 {
+                if let Some(local_update_subs) = local_update_subs_weak.upgrade() {
+                    if !local_update_subs.inner().is_empty() {
+                        let bytes = { export_fast_updates_in_range(&oplog.lock(), &[id_span]) };
+                        panic.run(|| local_update_subs.emit(&(), bytes));
+                    }
                 }
             }
+            panic.resume();
         }));
 
         Ok(txn)
@@ -99,10 +124,46 @@ impl crate::LoroDoc {
             return;
         }
 
-        let txn = self
-            .txn()
-            .expect("auto-commit should be able to create a transaction");
-        self_txn.replace(txn);
+        *self_txn = self.auto_commit_txn(None);
+    }
+
+    /// [`Self::start_auto_commit`] for a caller about to write: it returns why the
+    /// transaction cannot start, see [`Self::auto_commit_txn`].
+    pub(crate) fn try_start_auto_commit(&self) -> LoroResult<()> {
+        self.auto_commit
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut self_txn = self.txn.lock();
+        if self_txn.is_none() && self.can_edit() {
+            *self_txn = Some(self.txn_under_lock()?);
+        }
+
+        Ok(())
+    }
+
+    /// The next auto-commit transaction, or `None` when the peer cannot write here.
+    ///
+    /// In detached editing, a custom peer id that already has ops after the state
+    /// version cannot start a transaction. That is no fault of the commit, export
+    /// or import that renews it, so they go on with no pending transaction. The
+    /// next write tries again in `with_txn` and reports
+    /// [`LoroError::ConcurrentOpsWithSamePeerID`] to its caller.
+    ///
+    /// The same goes for a manual transaction that is still open: the next write
+    /// reports [`LoroError::DuplicatedTransactionError`].
+    pub(crate) fn auto_commit_txn(&self, options: Option<CommitOptions>) -> Option<Transaction> {
+        match self.txn_under_lock() {
+            Ok(mut txn) => {
+                if let Some(options) = options {
+                    txn.set_options(options);
+                }
+                Some(txn)
+            }
+            Err(
+                LoroError::ConcurrentOpsWithSamePeerID { .. }
+                | LoroError::DuplicatedTransactionError,
+            ) => None,
+            Err(err) => panic!("auto-commit should be able to create a transaction: {err}"),
+        }
     }
 
     #[inline]
@@ -113,13 +174,7 @@ impl crate::LoroDoc {
                 return;
             }
 
-            let mut txn = self
-                .txn()
-                .expect("auto-commit should be able to renew a transaction");
-            if let Some(options) = options {
-                txn.set_options(options);
-            }
-            self_txn.replace(txn);
+            *self_txn = self.auto_commit_txn(options);
         }
     }
 
@@ -134,13 +189,7 @@ impl crate::LoroDoc {
                 return;
             }
 
-            let mut txn = self
-                .txn()
-                .expect("auto-commit should be able to renew a transaction");
-            if let Some(options) = options {
-                txn.set_options(options);
-            }
-            guard.replace(txn);
+            *guard = self.auto_commit_txn(options);
         }
     }
 }
@@ -473,11 +522,29 @@ impl Transaction {
     }
 
     pub fn commit(mut self) -> Result<Option<CommitOptions>, LoroError> {
-        self._commit()
+        let mut panic = DeferredPanic::default();
+        let ans = self._commit(&mut panic);
+        panic.resume();
+        ans
     }
 
-    #[tracing::instrument(level = "debug", skip(self))]
-    fn _commit(&mut self) -> Result<Option<CommitOptions>, LoroError> {
+    /// [`Self::commit`] for a caller that holds the doc's txn lock: a panic of a
+    /// pre-commit callback is put in `panic`, to be raised after the lock is
+    /// released.
+    pub(crate) fn commit_deferring_panic(
+        mut self,
+        panic: &mut DeferredPanic,
+    ) -> Result<Option<CommitOptions>, LoroError> {
+        self._commit(panic)
+    }
+
+    /// A pre-commit callback that panics is user code panicking in the middle
+    /// of a commit: the change is already applied to the state and the op log
+    /// holds it as uncommitted. The commit is finished as if the callback had
+    /// returned, and its panic is put in `panic` to be raised once no doc lock
+    /// is held.
+    #[tracing::instrument(level = "debug", skip(self, panic))]
+    fn _commit(&mut self, panic: &mut DeferredPanic) -> Result<Option<CommitOptions>, LoroError> {
         if self.finished {
             return Ok(None);
         }
@@ -514,14 +581,16 @@ impl Transaction {
         }
 
         let modifier = ChangeModifier::default();
-        doc.pre_commit_subs.emit(
-            &(),
-            PreCommitCallbackPayload {
-                change_meta,
-                origin: self.origin.to_string(),
-                modifier: modifier.clone(),
-            },
-        );
+        panic.run(|| {
+            doc.pre_commit_subs.emit(
+                &(),
+                PreCommitCallbackPayload {
+                    change_meta,
+                    origin: self.origin.to_string(),
+                    modifier: modifier.clone(),
+                },
+            )
+        });
 
         let mut oplog = doc.oplog.lock();
         let mut state = doc.state.lock();
@@ -575,7 +644,9 @@ impl Transaction {
         drop(state);
         drop(oplog);
         if let Some(on_commit) = self.on_commit.take() {
-            assert!(!doc.txn.is_locked());
+            // Not under this thread's transaction lock. Another thread may hold it: a
+            // manual transaction commits without it.
+            debug_assert!(doc.txn.can_lock_in_this_thread());
             on_commit(&doc.state.clone(), &doc.oplog.clone(), self.id_span());
         }
         Ok(None)
@@ -876,7 +947,13 @@ impl Drop for Transaction {
         if !self.finished {
             // TODO: should we abort here or commit here?
             // what if commit fails?
-            self._commit().unwrap();
+            let mut panic = DeferredPanic::default();
+            let ans = self._commit(&mut panic);
+            // Raising it while already unwinding would abort the process.
+            if !std::thread::panicking() {
+                panic.resume();
+            }
+            ans.unwrap();
         }
     }
 }
@@ -1015,11 +1092,10 @@ fn change_to_diff(
                     let mut index = pos;
                     for op in ops_for_hint.iter() {
                         let (range, _) = op.content.as_list().unwrap().as_insert().unwrap();
-                        let values = doc
-                            .arena
-                            .get_values(range.to_range())
-                            .into_iter()
-                            .map(|v| ValueOrHandler::from_value(v, &doc));
+                        let values = range
+                            .as_slice()
+                            .iter()
+                            .map(|v| ValueOrHandler::from_value(v.clone(), &doc));
                         let len = values.len();
                         ans.push(TxnContainerDiff {
                             idx: container_idx,

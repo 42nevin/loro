@@ -19,7 +19,6 @@ pub struct Work {
     pub container_slot_foreign_owner_rebinds: usize,
     pub container_sparse_slots_initialized: usize,
     pub arena_id_entries_cloned: usize,
-    pub arena_value_entries_cloned: usize,
     /// Explicit contiguous callback gathers, separate from persistent path copies.
     pub arena_callback_entries_materialized: usize,
     pub change_block_values_cloned: usize,
@@ -191,13 +190,6 @@ pub(crate) fn arena_id_clone() {
     WORK.with(|slot| {
         if let Some(w) = slot.borrow_mut().as_mut() {
             w.arena_id_entries_cloned += 1;
-        }
-    });
-}
-pub(crate) fn arena_value_clone() {
-    WORK.with(|slot| {
-        if let Some(w) = slot.borrow_mut().as_mut() {
-            w.arena_value_entries_cloned += 1;
         }
     });
 }

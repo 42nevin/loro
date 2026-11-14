@@ -1,9 +1,9 @@
 # Native candidate ownership and retained-history work
 
-Verified against code 2026-11-02.
+Verified against code 2026-11-14.
 
-This experimental provider extends `LoroDoc::fork_cow` from base
-`5f7671263f99313fd1274d9887f583aa0ca22b0c`. A candidate has separate mutable
+This provider retains `LoroDoc::fork_cow` on the current 1.18.0 main line.
+A candidate has separate mutable
 owners, configuration, locks, lazy cells and rollback state. Immutable primary
 payload and metadata may share persistent roots. There is no second resident
 history mirror, snapshot fallback, or history compaction at the fork boundary.
@@ -18,7 +18,7 @@ and its durable acceptance/Unknown behavior require separate qualification.
 ## String metadata
 
 `arena/str_arena.rs` stores the Unicode-to-byte index and sealed-segment
-boundaries in primary `im::Vector` roots. Each owner retains a private append
+boundaries in primary `imbl::Vector` roots. Each owner retains a private append
 tail. Segment reads seek the requested absolute offset rather than scanning the
 historical prefix. Rollback seeks the retained boundary, truncates the owner's
 roots and shortens only its last surviving immutable slice. Older owners retain
@@ -92,19 +92,19 @@ path-reference and selected block/header copies are reported separately.
 
 ## Shared arena primary tables
 
-`arena.rs` uses persistent ID, depth, root and value vectors and persistent
-ID/parent maps. Locks and resolvers retain their distinct ownership rules:
-legacy `fork` keeps its original string/resolver semantics, while `fork_cow`
-installs private string state and clears source-bound resolvers. Container IDs
-are never renumbered or freed by rollback. Failure rollback still filters invalid
-normal parent links, invalidates depths and truncates only values/text.
+`arena.rs` uses persistent ID, depth and root vectors and persistent ID/parent
+maps. Locks and resolvers retain their distinct ownership rules: legacy `fork`
+keeps its original string/resolver semantics, while `fork_cow` installs private
+string state and clears source-bound resolvers. Container IDs are never
+renumbered or freed by rollback. Failure rollback still filters invalid normal
+parent links, invalidates depths and truncates text.
 
-Contiguous callback APIs preserve signatures, bounds checks and lock lifetime.
-`with_idx_to_id` explicitly gathers its requested complete ID output;
-`with_values` gathers only the requested range. These are not implicit fork
-copies. Indexed value-range equality does not gather a historical prefix.
-Actual ID/value leaf clones are counted; hash-map, primitive depth and root path
-copies are not fully instrumented. Hash collisions also prevent a universal
+The main line no longer stores operation values in `SharedArena`. The obsolete
+COW value vector, accessors and clone observer were removed with it; values now
+follow main's owned operation-value slices. The ID-only callback
+`with_idx_to_id` explicitly gathers its requested complete output while retaining
+the lock. Actual ID leaf clones are counted; hash-map, primitive depth and root
+path copies are not fully instrumented. Hash collisions prevent a universal
 worst-case logarithmic claim for the Fx-hashed maps.
 
 ## Container slots and lazy ownership
@@ -128,7 +128,8 @@ late-root cold-edit fixture changed from 3/19/131 initialized dense slots to one
 occupied insertion and zero enumeration at each history size.
 
 Fork also resets only the existing bounded ordinary decoded-value cache in the
-child: at most 2048 queued entries in production (16 in tests), with stale entries
+child: at most the configured decoded-value cache limit (default 2048 in production,
+16 in internal tests), with stale entries
 skipped. Reset retains encoded wrapper presence and load-state flags, so it does
 not force a later full KV scan. This is bounded current-cache work, not zero work.
 Normal cache-producing read APIs must use the tracked read boundary. Arbitrary
@@ -154,6 +155,24 @@ sharing change removed those BlockMeta clones. **MemKvStore's BTreeMap clone and
 its table-wrapper vector clone remain.** Generic multiple-table imports are not
 proven constant-time, and no export/compaction was inserted to shrink them.
 
+## Integration with the current main line
+
+Main already contains the concurrent-import frontier/filter optimizations and
+later fallible history queries. Use those implementations directly, including
+the current replay-container tracker paths. The only adaptation at the frontier
+walk is reading an immutable optional vector. Fallible DAG vector construction
+returns the computed value, and callers use that return value rather than
+expecting a captured node handle to change. `seed_vv_of_deps` publishes a vector
+only on this owner's map path for the same causal start, preserving the cold
+history shortcut without a shared mutable cell.
+
+Persistent fork additions use main's `imbl` dependency; there is no parallel
+`im` implementation. The public/internal Loro manifests directly name the
+in-tree `generic-btree`, whose manifest directly names the instrumented
+`loro-thunderdome`. Cargo does not propagate a dependency workspace's patches,
+so these path edges are required for a Git dependency to carry the actual COW
+implementation to an external consumer.
+
 ## Measurement and qualification boundaries
 
 `cow_work` is opt-in per thread under test/test_utils. It reports actual clone
@@ -162,9 +181,11 @@ resets and dependency-level KV/arena work. Entries are not payload bytes, RSS or
 a CPU bound. Counters record attempted operations if a clone panics. Removed
 bulk-operation counters do not certify uninstrumented work as zero.
 
-Every optimized layer had a genuine behavioral counter RED before its runtime
-change. Final native gates include the five fixed-input phase fixtures, fork and
-import atomicity controls, KV tests and the internal suite (434 passed, four
-ignored). These native outcomes do not replace the separate application
-feature/default comparison, durability tests or runtime measurements. Sync,
-arbitrary-DAG proof reconstruction and cold recovery are not solved here.
+The original metadata experiment recorded behavioral counter failures before
+its changes and then passed five fixed-input phase fixtures, fork/import
+atomicity controls, KV tests and its 434-test internal suite. Those counts and
+the measurements above describe that historical provider, not the current
+main integration. Current integration requires fresh native and consuming
+application qualification. No application latency improvement follows from
+the earlier measurements. Sync, arbitrary-DAG proof reconstruction and cold
+recovery are not solved here.

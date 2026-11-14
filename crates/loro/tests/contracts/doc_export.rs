@@ -216,8 +216,10 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
 
     let start = VersionVector::default();
     let end = doc.oplog_vv();
-    let compressed = doc.export_json_updates(&start, &end);
-    let uncompressed = doc.export_json_updates_without_peer_compression(&start, &end);
+    let compressed = doc.export_json_updates(&start, &end).unwrap();
+    let uncompressed = doc
+        .export_json_updates_without_peer_compression(&start, &end)
+        .unwrap();
     assert!(compressed.peers.is_some());
     assert!(uncompressed.peers.is_none());
 
@@ -355,7 +357,7 @@ fn checkout_diff_apply_diff_and_path_queries_follow_contract() -> anyhow::Result
     traveler.checkout(&v1)?;
     assert!(traveler.is_detached());
     assert_eq!(deep_json(&traveler), expected_v1);
-    traveler.checkout_to_latest();
+    traveler.try_checkout_to_latest().unwrap();
     assert_eq!(deep_json(&traveler), deep_json(&doc));
 
     Ok(())

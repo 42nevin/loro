@@ -1,8 +1,80 @@
-import { Cursor, LoroDoc, UndoManager } from "../bundler/index";
-import { describe, expect, test } from "vitest";
+import { Cursor, LoroDoc, LoroMap, UndoManager } from "../bundler/index";
+import { describe, expect, test, vi } from "vitest";
 import { expectDefined } from "./helpers";
 
 describe("undo", () => {
+  test.each([false, true])(
+    "no-op undo preserves an earlier item (parent=%s)",
+    (parent) => {
+      const doc = new LoroDoc();
+      doc.setPeerId(1);
+      const list = doc.getMovableList("list");
+      list.insert(0, 1);
+      list.insert(1, 2);
+      doc.commit();
+      const remote = new LoroDoc();
+      remote.setPeerId(2);
+      remote.import(doc.export({ mode: "snapshot" }));
+      const undo = new UndoManager(doc, { mergeInterval: 0 });
+      const root = doc.getMap("root");
+      if (parent) {
+        root.setContainer("prior", new LoroMap()).set("value", 42);
+      } else {
+        root.set("prior", 42);
+      }
+      doc.commit();
+      list.insert(0, 0);
+      doc.commit();
+      remote.import(doc.export({ mode: "update" }));
+      remote.getMovableList("list").delete(0, 1);
+      remote.commit();
+      doc.import(remote.export({ mode: "update" }));
+
+      const before = doc.toJSON();
+      expect(undo.undo()).toBe(false);
+      expect(doc.toJSON()).toEqual(before);
+      expect(undo.canUndo()).toBe(true);
+      expect(undo.canRedo()).toBe(false);
+      expect(undo.undo()).toBe(true);
+      expect(root.get("prior")).toBeUndefined();
+      expect(undo.redo()).toBe(true);
+      expect(doc.toJSON()).toEqual(before);
+    },
+  );
+
+  test("no-op redo preserves a later parent creation", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId(1);
+    const list = doc.getMovableList("list");
+    list.insert(0, 1);
+    list.insert(1, 2);
+    doc.commit();
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    list.move(0, 1);
+    doc.commit();
+    const root = doc.getMap("root");
+    root.setContainer("parent", new LoroMap());
+    doc.commit();
+    expect(undo.undo()).toBe(true);
+    expect(undo.undo()).toBe(true);
+    const remote = new LoroDoc();
+    remote.setPeerId(2);
+    remote.import(doc.export({ mode: "snapshot" }));
+    remote.getMovableList("list").delete(0, 1);
+    remote.commit();
+    doc.import(remote.export({ mode: "update" }));
+
+    const before = doc.toJSON();
+    expect(undo.redo()).toBe(false);
+    expect(doc.toJSON()).toEqual(before);
+    expect(undo.canRedo()).toBe(true);
+    expect(undo.canUndo()).toBe(false);
+    expect(undo.redo()).toBe(true);
+    expect(root.get("parent")).toBeDefined();
+    expect(undo.undo()).toBe(true);
+    expect(doc.toJSON()).toEqual(before);
+  });
+
   test("basic text undo", () => {
     const doc = new LoroDoc();
     doc.setPeerId(1);
@@ -39,6 +111,84 @@ describe("undo", () => {
     expect(doc.toJSON()).toStrictEqual({
       text: "hello world!",
     });
+  });
+
+  test.each([
+    [0, -500, false, false],
+    [0, 0, false, false],
+    [0, 500, false, false],
+    [1000, -500, false, false],
+    [1000, 0, false, true],
+    [1000, 500, false, true],
+    [1000, 1000, false, false],
+    [0, -500, true, true],
+  ])(
+    "merge interval %s with clock delta %s and manual group %s",
+    (mergeInterval, delta, grouped, merges) => {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(100000);
+      try {
+        const doc = new LoroDoc();
+        const text = doc.getText("text");
+        const undo = new UndoManager(doc, { mergeInterval });
+        if (grouped) undo.groupStart();
+        text.insert(0, "a");
+        doc.commit();
+        clock.mockReturnValue(100000 + delta);
+        text.insert(1, "b");
+        doc.commit();
+        if (grouped) undo.groupEnd();
+
+        expect(undo.undo()).toBe(true);
+        expect(text.toString()).toBe(merges ? "" : "a");
+        expect(undo.redo()).toBe(true);
+        expect(text.toString()).toBe("ab");
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  test("import starts a new merge window and preserves onPush metadata", () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100000);
+    try {
+      const doc = new LoroDoc();
+      doc.setPeerId(1);
+      const remote = new LoroDoc();
+      remote.setPeerId(2);
+      const text = doc.getText("text");
+      text.insert(0, "ab");
+      doc.commit();
+      const onPush = vi.fn(() => ({ value: text.toString(), cursors: [] }));
+      const onPop = vi.fn();
+      const undo = new UndoManager(doc, {
+        mergeInterval: 500,
+        onPush,
+        onPop,
+      });
+      text.insert(1, "X");
+      doc.commit();
+      remote.import(doc.export({ mode: "snapshot" }));
+      remote.getText("text").delete(1, 1);
+      remote.commit();
+      doc.import(remote.export({ mode: "snapshot" }));
+
+      clock.mockReturnValue(100300);
+      text.delete(0, 1);
+      doc.commit();
+      clock.mockReturnValue(100600);
+      text.delete(0, 1);
+      doc.commit();
+      expect(onPush).toHaveBeenCalledTimes(3);
+      expect(text.toString()).toBe("");
+      expect(undo.undo()).toBe(true);
+      expect(text.toString()).toBe("ab");
+      // The merged edit must retain the new item's metadata from the first deletion.
+      expect(onPop.mock.calls[0][1].value).toBe("b");
+      expect(undo.redo()).toBe(true);
+      expect(text.toString()).toBe("");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("merge", async () => {
@@ -78,6 +228,105 @@ describe("undo", () => {
       undo.undo();
     }
     expect(doc.getText("text").length).toBe(100);
+  });
+
+  test("redo respects a reduced undo limit (#1232)", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    text.insert(0, "a");
+    doc.commit();
+    text.insert(1, "b");
+    doc.commit();
+    expect(undo.undo()).toBe(true);
+    undo.setMaxUndoSteps(1);
+    expect(undo.redo()).toBe(true);
+    expect(undo.undo()).toBe(true);
+    expect(text.toString()).toBe("a");
+    expect(undo.canUndo()).toBe(false);
+    undo.free();
+  });
+
+  test.each([0, 1])("shrinking to %s keeps callbacks aligned", (limit) => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    let nextId = 0;
+    const popped: { isUndo: boolean; value: unknown; cursors: number }[] = [];
+    const undo = new UndoManager(doc, {
+      mergeInterval: 0,
+      onPush: () => ({
+        value: ++nextId,
+        cursors: [expectDefined(text.getCursor(0, -1))],
+      }),
+      onPop: (isUndo, meta) => {
+        popped.push({
+          isUndo,
+          value: meta.value,
+          cursors: meta.cursors.length,
+        });
+        for (const cursor of meta.cursors) {
+          expect(expectDefined(doc.getCursorPos(cursor)).offset).toBe(0);
+        }
+      },
+    });
+    for (let i = 0; i < 3; i++) {
+      text.insert(i, "x");
+      doc.commit();
+    }
+    expect(undo.undo()).toBe(true); // Retain a redo item while shrinking.
+    expect(popped).toEqual([{ isUndo: true, value: 3, cursors: 1 }]);
+    undo.setMaxUndoSteps(limit);
+    expect(undo.canUndo()).toBe(limit > 0);
+    expect(popped).toHaveLength(1); // Eviction is not an undo/pop callback.
+    expect(undo.redo()).toBe(true);
+    expect(popped[1]).toEqual({ isUndo: false, value: 4, cursors: 1 });
+    expect(text.toString()).toBe("xxx");
+    expect(undo.undo()).toBe(limit > 0);
+    expect(undo.canUndo()).toBe(false);
+    if (limit > 0) {
+      expect(popped[2]).toEqual({ isUndo: true, value: 5, cursors: 1 });
+    } else {
+      expect(popped).toHaveLength(2);
+      text.insert(3, "y");
+      doc.commit();
+      expect(undo.canUndo()).toBe(false);
+      undo.setMaxUndoSteps(1);
+      text.insert(4, "z");
+      doc.commit();
+      expect(undo.undo()).toBe(true);
+      expect(popped[2]).toEqual({ isUndo: true, value: 7, cursors: 1 });
+      expect(text.toString()).toBe("xxxy");
+      expect(undo.canUndo()).toBe(false);
+    }
+    undo.free();
+  });
+
+  test("onPush metadata survives eviction at the undo limit", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    let before = 0;
+    let restored: { value: unknown; cursors: Cursor[] } | undefined;
+    const undo = new UndoManager(doc, {
+      maxUndoSteps: 3,
+      mergeInterval: 0,
+      onPush: () => ({ value: before, cursors: [expectDefined(text.getCursor(before))] }),
+      onPop: (_isUndo, meta) => {
+        restored = meta;
+      },
+    });
+    for (let i = 0; i < 10; i++) {
+      before = text.length;
+      text.insert(before, "x");
+      doc.commit();
+    }
+    for (let i = 0; i < 3; i++) {
+      const length = text.length;
+      expect(undo.undo()).toBe(true);
+      expect(restored?.value).toBe(length - 1);
+      expect(restored?.cursors.length).toBe(1);
+    }
+    expect(undo.undo()).toBe(false);
+    undo.free();
   });
 
   test("max undo steps after remote update and undo", () => {

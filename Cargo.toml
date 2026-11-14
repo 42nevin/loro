@@ -15,6 +15,7 @@ members = [
     "crates/loro-wasm-tools",
     "crates/generic-btree",
     "crates/loro-thunderdome",
+    "crates/json-float-consumer",
 ]
 resolver = "2"
 

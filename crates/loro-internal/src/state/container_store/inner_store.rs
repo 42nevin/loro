@@ -17,7 +17,12 @@ use super::ContainerWrapper;
 // Slots share immutable owner-bound inputs. Every state/value/decode access first
 // makes the selected slot private and binds it to this store, including after the
 // original owner is dropped. Metadata-only reads never expose a State reference.
-type SlotMap = im::HashMap<usize, StoreSlot, BuildHasherDefault<FxHasher>>;
+type SlotMap = imbl::GenericHashMap<
+    usize,
+    StoreSlot,
+    BuildHasherDefault<FxHasher>,
+    imbl::shared_ptr::DefaultSharedPtr,
+>;
 struct StoreOwner;
 struct StoreSlot {
     owner: Arc<StoreOwner>,
@@ -56,31 +61,12 @@ impl StoreSlot {
     }
 }
 
-/// Upper bound on how many lazy containers keep their decoded value cached in
-/// memory for the read paths (`map_get`, `list_get`, text reads, ...).
-///
-/// Reading a container through a handler decodes its value into the wrapper
-/// once so repeated reads of the same container are cheap. Without a bound, a
-/// container-by-container walk over an imported document pins O(containers
-/// ever read) of memory until the doc is dropped — about 4 KB per container,
-/// which traps wasm32 at the 4 GiB limit around one million containers
-/// (loro-dev/loro#1092). Evicted wrappers are re-created from the KV store on
-/// the next read, so eviction only costs a re-decode. The queue is a
-/// second-chance FIFO: a container whose cached value is hit again survives
-/// one eviction pass, which keeps ancestors hot during deep walks.
-#[cfg(not(test))]
-const MAX_CACHED_CONTAINER_VALUES: usize = 2048;
-/// Tests use a small bound so exercising eviction does not require building
-/// thousands of containers.
-#[cfg(test)]
-pub(super) const MAX_CACHED_CONTAINER_VALUES: usize = 16;
-
 /// The invariants about this struct:
 ///
 /// - `kv` is either the same or older than `store`.
 /// - `store` is a cache over `kv`: every container in `kv` is either present in
 ///   `store` or was evicted from it by the bounded decoded-value cache
-///   ([`MAX_CACHED_CONTAINER_VALUES`]). Evicted entries are re-created from
+///   (see `Configure::decoded_value_cache_limit`). Evicted entries are re-created from
 ///   `kv` on the next access, so lookups must always fall back to `kv` on a
 ///   `store` miss, regardless of `load_state`.
 /// - `load_state == AllLoaded` means every `kv` entry was materialized into
@@ -97,7 +83,7 @@ pub(crate) struct InnerStore {
     config: Configure,
     /// FIFO (with a second-chance bit on each wrapper) of containers whose
     /// decoded value is currently cached in `store`. Bounded by
-    /// [`MAX_CACHED_CONTAINER_VALUES`]. Entries may be stale (the wrapper was
+    /// `Configure::decoded_value_cache_limit()`. Entries may be stale (the wrapper was
     /// dropped or materialized into a full state); eviction skips those.
     value_cache_queue: VecDeque<ContainerIdx>,
     /// True once the value cache has evicted at least one wrapper since the
@@ -363,7 +349,7 @@ impl InnerStore {
 
     /// Track a wrapper whose read may have populated the decoded-value cache,
     /// and evict the oldest cached values once the cache exceeds
-    /// [`MAX_CACHED_CONTAINER_VALUES`].
+    /// the configured limit (2048 by default).
     ///
     /// Eviction drops the whole wrapper from `store`; the wrapper is a pure
     /// cache over the KV bytes (`ContainerWrapper::is_evictable_cached_value`
@@ -384,7 +370,14 @@ impl InnerStore {
             .unwrap()
             .mark_value_cache_referenced();
 
-        while self.value_cache_queue.len() > MAX_CACHED_CONTAINER_VALUES {
+        self.trim_value_cache();
+    }
+
+    /// Second-chance FIFO: hot ancestors survive an eviction pass during deep
+    /// walks. Only flushed lazy wrappers are evictable; dirty state stays pinned.
+    pub(super) fn trim_value_cache(&mut self) {
+        let limit = self.config.decoded_value_cache_limit();
+        while self.value_cache_queue.len() > limit {
             let Some(victim) = self.value_cache_queue.pop_front() else {
                 break;
             };
@@ -438,6 +431,17 @@ impl InnerStore {
         }
 
         Ok(None)
+    }
+
+    /// Unlike a handler read, this does not load KV bytes, enqueue a wrapper,
+    /// mark a cache reference, or materialize a LoroValue.
+    pub(super) fn resident_map_is_empty(&self, idx: ContainerIdx) -> Option<bool> {
+        if idx.get_type() != ContainerType::Map {
+            return None;
+        }
+        let entry = &self.store.get(&Self::slot(idx))?.wrapper;
+        debug_assert_eq!(entry.kind(), idx.get_type());
+        entry.resident_map_is_empty()
     }
 
     /// Read a container's current value without retaining a wrapper loaded only for this read.
@@ -785,7 +789,7 @@ impl InnerStore {
     }
 
     /// Number of wrappers currently holding an evictable cached decoded value.
-    /// Must stay bounded by [`MAX_CACHED_CONTAINER_VALUES`] no matter how many
+    /// Must stay bounded by the configured limit no matter how many
     /// containers have been read (loro-dev/loro#1092).
     #[cfg(test)]
     pub(super) fn cached_value_count_for_test(&self) -> usize {
@@ -896,7 +900,7 @@ mod tests {
     #[test]
     fn cow_same_owner_queue_survives_detach_and_evicts_without_affecting_child() {
         let doc = crate::LoroDoc::new_auto_commit();
-        let n = MAX_CACHED_CONTAINER_VALUES * 2;
+        let n = Configure::default().decoded_value_cache_limit() * 2;
         for i in 0..n {
             doc.get_map(format!("map{i}"))
                 .insert("value", i as i64)
@@ -928,10 +932,13 @@ mod tests {
         for idx in &indices[1..] {
             assert!(lazy_map_value(&mut source, *idx).is_ok());
         }
-        assert!(source.cached_value_count_for_test() <= MAX_CACHED_CONTAINER_VALUES);
+        assert!(
+            source.cached_value_count_for_test()
+                <= Configure::default().decoded_value_cache_limit()
+        );
         assert!(!source.has_cached_value_for_test(indices[0]));
         assert_eq!(lazy_map_value(&mut source, indices[0]).unwrap(), first);
-        assert!(source.value_cache_queue.len() <= MAX_CACHED_CONTAINER_VALUES);
+        assert!(source.value_cache_queue.len() <= Configure::default().decoded_value_cache_limit());
         assert_eq!(child.value_cache_queue.len(), 1);
         assert!(child.has_cached_value_for_test(indices[0]));
         assert_eq!(lazy_map_value(&mut child, indices[0]).unwrap(), first);
@@ -961,7 +968,7 @@ mod tests {
     #[test]
     fn cow_repeated_fork_disjoint_lazy_reads_keep_cache_bounded_and_tracked() {
         let doc = crate::LoroDoc::new_auto_commit();
-        let n = MAX_CACHED_CONTAINER_VALUES * 3;
+        let n = Configure::default().decoded_value_cache_limit() * 3;
         for i in 0..n {
             doc.get_map(format!("map{i}"))
                 .insert("value", i as i64)
@@ -997,7 +1004,7 @@ mod tests {
             );
             let cached = current.cached_value_count_for_test();
             assert!(
-                cached <= MAX_CACHED_CONTAINER_VALUES,
+                cached <= Configure::default().decoded_value_cache_limit(),
                 "fork {i}: {cached} physically cached values"
             );
             assert!(
@@ -1019,7 +1026,7 @@ mod tests {
         let arena = SharedArena::new();
         let id = ContainerID::new_root("broken", ContainerType::Map);
         let idx = arena.register_container(&id);
-        let mut source = InnerStore::new(arena.clone(), Configure::default());
+        let source = InnerStore::new(arena.clone(), Configure::default());
         source.kv.set_all(vec![(
             Bytes::from(id.to_bytes()),
             encoded_container_header(ContainerType::Map, None),

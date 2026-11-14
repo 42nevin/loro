@@ -47,7 +47,8 @@ fn doc_with_unknown_in(setup: impl Fn(&LoroDoc) -> ContainerID) -> (LoroDoc, Con
     let text_id = setup(&doc);
     doc.commit();
     let json = serde_json::to_string(
-        &doc.export_json_updates_without_peer_compression(&Default::default(), &doc.oplog_vv()),
+        &doc.export_json_updates_without_peer_compression(&Default::default(), &doc.oplog_vv())
+            .unwrap(),
     )
     .unwrap();
     let text_cid = text_id.to_string();
@@ -299,7 +300,7 @@ fn existing_unknown_containers_keep_working() {
     let v1 = doc.state_frontiers();
     doc.checkout(&v0).unwrap();
     assert_eq!(json(&doc), serde_json::json!({"mlist": [null, "a", "b"]}));
-    doc.checkout_to_latest();
+    doc.try_checkout_to_latest().unwrap();
 
     doc.revert_to(&v0).unwrap();
     doc.commit();
@@ -363,7 +364,8 @@ fn edited_unknown_child_updates() -> String {
     counter.increment(2.0).unwrap();
     doc.commit();
     let json = serde_json::to_string(
-        &doc.export_json_updates_without_peer_compression(&Default::default(), &doc.oplog_vv()),
+        &doc.export_json_updates_without_peer_compression(&Default::default(), &doc.oplog_vv())
+            .unwrap(),
     )
     .unwrap();
     assert!(json.contains("cid:0@1:Counter") && json.contains(r#""type":"counter""#));
@@ -389,7 +391,7 @@ fn import_and_checkout_unknown_container_created_and_edited_together() {
         assert_eq!(doc.get_deep_value().to_json_value(), expected);
         doc.checkout(&Default::default()).unwrap();
         assert!(doc.get_map("map").get("k").is_none());
-        doc.checkout_to_latest();
+        doc.try_checkout_to_latest().unwrap();
         assert_eq!(doc.get_deep_value().to_json_value(), expected);
     }
 }

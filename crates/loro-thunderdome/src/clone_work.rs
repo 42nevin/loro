@@ -36,7 +36,9 @@ pub(crate) fn record<T>(storage: usize, occupied: usize) {
             entry.clone_calls = entry.clone_calls.saturating_add(1);
             entry.storage_slots = entry.storage_slots.saturating_add(storage);
             entry.occupied_slots = entry.occupied_slots.saturating_add(occupied);
-            entry.vacant_slots = entry.vacant_slots.saturating_add(storage.saturating_sub(occupied));
+            entry.vacant_slots = entry
+                .vacant_slots
+                .saturating_add(storage.saturating_sub(occupied));
         }
     });
 }

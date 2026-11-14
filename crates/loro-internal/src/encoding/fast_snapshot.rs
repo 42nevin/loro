@@ -13,11 +13,19 @@
 //!
 //!
 //!
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
 
 use crate::{
-    change::Change, encoding::shallow_snapshot, oplog::ChangeStore, version::Frontiers, LoroDoc,
-    OpLog, VersionVector,
+    change::Change,
+    configure::{DefaultRandom, SecureRandomGenerator},
+    encoding::shallow_snapshot,
+    oplog::ChangeStore,
+    sync::AtomicUsize,
+    version::Frontiers,
+    LoroDoc, OpLog, VersionVector,
 };
 use bytes::{Buf, Bytes};
 use loro_common::{HasCounterSpan, IdSpan, InternalString, LoroEncodeError, LoroError, LoroResult};
@@ -275,7 +283,7 @@ pub(crate) fn decode_snapshot_inner(
 impl OpLog {
     pub(super) fn decode_change_store(&mut self, bytes: bytes::Bytes) -> LoroResult<()> {
         let v = self.change_store().import_all(bytes)?;
-        self.dag.set_version_by_fast_snapshot_import(v);
+        self.dag.set_version_by_fast_snapshot_import(v)?;
         self.refresh_visible_op_count();
         Ok(())
     }
@@ -322,8 +330,9 @@ fn encode_snapshot_inner_with(
         let latest = oplog.frontiers().clone();
         drop(state);
         drop(oplog);
+        // The op log can hold history the state rejects, imported while detached.
         doc._checkout_without_emitting(&latest, false, true)
-            .unwrap();
+            .map_err(LoroEncodeError::from)?;
         state = doc.app_state().lock();
     }
     // Every container referenced by applied ops/diffs already has a store entry
@@ -346,7 +355,11 @@ fn encode_snapshot_inner_with(
     snapshot
 }
 
-pub(crate) fn decode_oplog(oplog: &mut OpLog, bytes: &[u8]) -> Result<Vec<Change>, LoroError> {
+pub(crate) fn decode_oplog(
+    oplog: &mut OpLog,
+    bytes: &[u8],
+    values: crate::oplog::ImportedValues,
+) -> Result<Vec<Change>, LoroError> {
     let oplog_len = bytes
         .get(0..4)
         .ok_or_else(|| LoroError::DecodeError("decode_oplog: missing length prefix".into()))?;
@@ -358,11 +371,8 @@ pub(crate) fn decode_oplog(oplog: &mut OpLog, bytes: &[u8]) -> Result<Vec<Change
     let oplog_bytes = bytes
         .get(4..4 + oplog_len)
         .ok_or_else(|| LoroError::DecodeError("decode_oplog: invalid oplog length".into()))?;
-    let mut changes = ChangeStore::decode_snapshot_for_updates(
-        oplog_bytes.to_vec().into(),
-        &oplog.arena,
-        oplog.vv(),
-    )?;
+    let mut changes =
+        ChangeStore::decode_snapshot_for_updates(oplog_bytes.to_vec().into(), oplog, values)?;
     changes.sort_unstable_by_key(|x| x.lamport);
     Ok(changes)
 }
@@ -399,8 +409,11 @@ pub(crate) fn decode_updates(oplog: &mut OpLog, body: Bytes) -> Result<Vec<Chang
             ));
         }
         let block_bytes = body.slice(index..end);
-        let new_changes = ChangeStore::decode_block_bytes(block_bytes, &oplog.arena)?;
-        changes.extend(new_changes);
+        changes.extend(
+            oplog
+                .change_store()
+                .decode_update_block(block_bytes, oplog.vv())?,
+        );
         index = end;
         reader = &reader[len..];
     }
@@ -548,6 +561,14 @@ mod tests {
     }
 }
 
+fn new_metadata_oplog() -> OpLog {
+    let oplog = OpLog::new(Arc::new(AtomicUsize::new(0)));
+    // Preserve the peer-ID draw made by the former temporary LoroDoc, including
+    // entropy failures and deterministic test/loom random sequences.
+    let _ = DefaultRandom.next_u64();
+    oplog
+}
+
 pub(crate) fn decode_snapshot_blob_meta(
     parsed: ParsedHeaderAndBody,
 ) -> LoroResult<ImportBlobMetadata> {
@@ -558,8 +579,7 @@ pub(crate) fn decode_snapshot_blob_meta(
         EncodedBlobMode::Snapshot
     };
 
-    let doc = LoroDoc::new();
-    let mut oplog = doc.oplog.lock();
+    let mut oplog = new_metadata_oplog();
     oplog.decode_change_store(oplog_bytes.to_vec().into())?;
     let timestamp = oplog.get_greatest_timestamp(oplog.dag.frontiers());
     let f = oplog.dag.shallow_since_frontiers().clone();
@@ -580,8 +600,7 @@ pub(crate) fn decode_snapshot_blob_meta(
 pub(crate) fn decode_updates_blob_meta(
     parsed: ParsedHeaderAndBody,
 ) -> LoroResult<ImportBlobMetadata> {
-    let doc = LoroDoc::new();
-    let mut oplog = doc.oplog.lock();
+    let mut oplog = new_metadata_oplog();
     let changes = decode_updates(&mut oplog, parsed.body.to_vec().into())?;
     let mut start_vv = VersionVector::new();
     let mut end_vv = VersionVector::new();

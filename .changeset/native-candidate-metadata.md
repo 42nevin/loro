@@ -9,6 +9,6 @@ explicit enumeration. Completed SSTable metadata can share immutable ownership
 without sharing decoded-block caches. Also correct an existing detached DAG
 slice dependency-cutoff overshoot.
 
-This experimental provider does not claim that all history queries, KV cloning,
+The native provider does not claim that all history queries, KV cloning,
 application edits, synchronization or recovery are constant-time. See
 `context/native-cow-string-metadata.md` for scope and qualification boundaries.

@@ -18,18 +18,26 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 
 ## Context Index
 
+- Undo/redo item boundaries when remote edits make an inverse a no-op:
+  [context/undo-history-boundaries.md](context/undo-history-boundaries.md).
+- Rust undo failure rollback and transaction writer serialization:
+  [context/undo-atomicity.md](context/undo-atomicity.md).
 - Encoding/import/export modes, current vs outdated formats, shallow snapshots:
   [context/internal-encoding.md](context/internal-encoding.md).
 - Mergeable container model, marker/cid rules, tests, and common pitfalls:
   [context/mergeable-containers.md](context/mergeable-containers.md).
-- `import_batch` force-detach, batch-wide rollback scope, and the never-exit-detached
-  invariant: [context/import-batch-atomicity.md](context/import-batch-atomicity.md).
+- `import_batch` force-detach, batch-wide rollback scope, the never-exit-detached
+  invariant, partial success and the per-blob outcomes of `import_batch_detailed`:
+  [context/import-batch-atomicity.md](context/import-batch-atomicity.md).
 - Which root containers are visible (history-touched vs handle-acquired), and
   why replays materialize empty roots:
   [context/root-container-visibility.md](context/root-container-visibility.md).
 - Imports that reuse local op ids (a shared peer id): the known-history check,
-  what counts as equal, and what it cannot catch:
+  parked changes, local writes, what counts as equal, and what it cannot catch:
   [context/import-peer-id-reuse.md](context/import-peer-id-reuse.md).
+- Frontiers, version vectors and peer ids from callers: normalization, APIs with
+  no error in their signature, a peer that cannot write in detached editing:
+  [context/version-input-contract.md](context/version-input-contract.md).
 - `apply_diff`/`revert_to` rollback of a failed batch, reused op ids, other
   threads: [context/apply-diff-atomicity.md](context/apply-diff-atomicity.md).
 - Movable-list `Move`/`Set` import validation, and why a move of a deleted element
@@ -40,12 +48,20 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   [context/shallow-snapshot-style-redaction.md](context/shallow-snapshot-style-redaction.md).
 - Rich-text insert positions next to style anchors, the insert cursor cache,
   and delete `start_id`s: [context/richtext-insert-positions.md](context/richtext-insert-positions.md).
+- Text delta UTF-8 chunks and B-tree batch insertion order:
+  [context/text-delta-chunking.md](context/text-delta-chunking.md).
 - Tree diff cache transitions and why their lamport window comes from the two
   versions, not the replay base: [context/tree-checkout-window.md](context/tree-checkout-window.md).
 - Tree event invariants (revived subtrees get `Create`s) and the two event
   paths, diff-calculator vs raw ops: [context/tree-events.md](context/tree-events.md).
+- Deep tree traversal, snapshot order, and iterative result disposal:
+  [context/tree-depth.md](context/tree-depth.md).
+- Fractional indexes with jitter (random trailing bytes) and the `new_between`
+  rules shared with the TS ports: [context/fractional-index-jitter.md](context/fractional-index-jitter.md).
 - loro.js tree diff item order, index counting, apply resolution, and batch dry-run:
   [context/loro-js-tree-diff.md](context/loro-js-tree-diff.md).
+- loro.js concurrent tree moves, skipped cycles, replay, checkout, and undo:
+  [context/loro-js-tree-moves.md](context/loro-js-tree-moves.md).
 - User-facing Loro usage, sync, editor integration, and performance guidance:
   [skills/loro/SKILL.md](skills/loro/SKILL.md).
 - Pure TypeScript runtime indexes, complexity contracts, benchmarks, and remaining gaps:
@@ -67,6 +83,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Bounded decoded-value cache in `InnerStore` (second-chance FIFO, eviction
   safety contract, loro-dev/loro#1092):
   [context/container-value-cache.md](context/container-value-cache.md).
+- Deep plain value decoding, Drop, and WASM conversion stack safety:
+  [context/deep-value-stack-safety.md](context/deep-value-stack-safety.md).
 - How the arena learns a container's parent (parsed changes, state KV, the op
   log's creator resolver), its locking (including `ChangeStore`'s lock order),
   and import rollback: [context/arena-parent-links.md](context/arena-parent-links.md).
@@ -80,6 +98,13 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Unknown container types (newer-version containers): never created locally,
   `apply_diff`/undo pre-check, events, test forging:
   [context/unknown-containers.md](context/unknown-containers.md).
+- Why parsed change blocks keep text and list values out of doc-wide arenas
+  (`ValueSlice`, tracker tables): [context/text-arena-growth.md](context/text-arena-growth.md).
+- User callbacks that panic (subscribers, pre-commit, local updates): no poisoned
+  locks, lost events or hangs: [context/callback-panics.md](context/callback-panics.md).
+- Where a long-lived `LoroDoc`'s memory goes, which operations expand lazy history,
+  release paths, the ranked optimization list, and what has landed:
+  [context/memory-analysis.md](context/memory-analysis.md).
 - Context backlog: [context/CONTEXT-GAPS.md](context/CONTEXT-GAPS.md).
 
 ## Commands

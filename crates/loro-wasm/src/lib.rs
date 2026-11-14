@@ -8,8 +8,8 @@
 mod container_tree;
 
 use convert::{
-    import_blob_metadata_to_js, import_status_to_js_value, js_diff_to_inner_diff,
-    js_json_schema_to_loro_json_schema, js_to_id_span, js_to_version_vector,
+    import_batch_detail_to_js_value, import_blob_metadata_to_js, import_status_to_js_value,
+    js_diff_to_inner_diff, js_json_schema_to_loro_json_schema, js_to_id_span, js_to_version_vector,
     js_value_to_loro_value, loro_json_schema_to_js_json_schema, resolved_diff_to_js,
 };
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
@@ -17,7 +17,8 @@ use loro_internal::{
     change::Lamport,
     configure::{StyleConfig, StyleConfigMap},
     container::{richtext::ExpandType, ContainerID},
-    cursor::{self, CannotFindRelativePosition, PosType, Side},
+    cursor::{self, PosType, Side},
+    diff::diff_impl::UpdateTimeoutError,
     encoding::ImportBlobMetadata,
     event::Index,
     handler::{
@@ -29,9 +30,10 @@ use loro_internal::{
     loro_common::{check_root_container_name, IdSpanVector},
     undo::{DiffBatch, UndoItemMeta, UndoOrRedo},
     version::{Frontiers, VersionRange},
-    ContainerType, DiffEvent, FxHashMap, HandlerTrait, IdSpan, LoroDoc as LoroDocInner, LoroResult,
-    LoroValue, MovableListHandler, SubscriberSetWithQueue, Subscription, TreeNodeWithChildren,
-    TreeParentId, UndoManager as InnerUndoManager, VersionVector as InternalVersionVector,
+    ContainerType, DiffEvent, FxHashMap, HandlerTrait, IdLp, IdSpan, LoroDoc as LoroDocInner,
+    LoroResult, LoroValue, MovableListHandler, SubscriberSetWithQueue, Subscription,
+    TreeNodeWithChildren, TreeParentId, UndoManager as InnerUndoManager,
+    VersionVector as InternalVersionVector,
 };
 use parking_lot::lock_api::ReentrantMutex;
 use rle::HasLength;
@@ -324,6 +326,14 @@ extern "C" {
     pub type JsID;
     #[wasm_bindgen(typescript_type = "{ peer: PeerID, counter: number }[]")]
     pub type JsIDs;
+    /// Stable MovableList element id. `lamport` is the insert op's lamport, not an op counter.
+    ///
+    /// `ElemId.peer` is `PeerID` (`${number}`), the same decimal string this
+    /// value is passed back into `getIndexOfElemId`.
+    #[wasm_bindgen(typescript_type = "ElemId")]
+    pub type JsIdLp;
+    #[wasm_bindgen(typescript_type = "ElemId[]")]
+    pub type JsIdLps;
     #[wasm_bindgen(typescript_type = "{ start: number, end: number }")]
     pub type JsRange;
     #[wasm_bindgen(typescript_type = "number|bool|string|null")]
@@ -416,11 +426,13 @@ extern "C" {
     pub type JsCommitOption;
     #[wasm_bindgen(typescript_type = "ImportStatus")]
     pub type JsImportStatus;
+    #[wasm_bindgen(typescript_type = "ImportBatchDetail")]
+    pub type JsImportBatchDetail;
     #[wasm_bindgen(typescript_type = "(change: Change) => boolean")]
     pub type JsTravelChangeFunction;
     #[wasm_bindgen(typescript_type = "(string|number)[]")]
     pub type JsContainerPath;
-    #[wasm_bindgen(typescript_type = "(string) => boolean")]
+    #[wasm_bindgen(typescript_type = "(text: string) => boolean")]
     pub type JsTextIterCallback;
     #[wasm_bindgen(typescript_type = "Uint8Array[]")]
     pub type JsBinaryArray;
@@ -512,6 +524,18 @@ mod observer {
     unsafe impl Sync for SafeJsValue {}
 }
 
+fn update_error_to_js(err: UpdateTimeoutError) -> JsValue {
+    match err {
+        UpdateTimeoutError::Timeout => JsError::new("Update timeout").into(),
+        UpdateTimeoutError::Loro(err) => JsError::new(&err.to_string()).into(),
+    }
+}
+
+fn js_binary_array_to_vec(data: JsBinaryArray) -> JsResult<Vec<Vec<u8>>> {
+    let data: Array = data.dyn_into()?;
+    Ok(data.iter().map(|x| Uint8Array::new(&x).to_vec()).collect())
+}
+
 fn ids_to_frontiers(ids: Vec<JsID>) -> JsResult<Frontiers> {
     let mut frontiers = Frontiers::default();
     for id in ids {
@@ -527,6 +551,29 @@ fn id_to_js(id: &ID) -> JsResult<JsValue> {
     Reflect::set(&obj, &"peer".into(), &id.peer.to_string().into())?;
     Reflect::set(&obj, &"counter".into(), &id.counter.into())?;
     Ok(obj.into())
+}
+
+fn idlp_to_js(id: &IdLp) -> JsResult<JsValue> {
+    let obj = Object::new();
+    Reflect::set(&obj, &"peer".into(), &id.peer.to_string().into())?;
+    Reflect::set(&obj, &"lamport".into(), &(id.lamport as f64).into())?;
+    Ok(obj.into())
+}
+
+fn js_to_idlp(id: JsIdLp) -> JsResult<IdLp> {
+    let value: JsValue = id.into();
+    let peer = js_peer_to_peer(Reflect::get(&value, &"peer".into())?)?;
+    let lamport_value = Reflect::get(&value, &"lamport".into())?;
+    let Some(lamport) = lamport_value.as_f64() else {
+        return Err(JsValue::from_str("lamport must be a number"));
+    };
+    if !lamport.is_finite() || lamport < 0.0 || lamport > u32::MAX as f64 || lamport.fract() != 0.0
+    {
+        return Err(JsValue::from_str(
+            "lamport must be an integer in 0..=4294967295",
+        ));
+    }
+    Ok(IdLp::new(peer, lamport as u32))
 }
 
 fn peer_id_to_js(peer: PeerID) -> JsStrPeerID {
@@ -709,6 +756,38 @@ impl LoroDoc {
         self.doc.set_record_timestamp(auto_record);
     }
 
+    /// Maximum number of lazily loaded container values retained by handler reads.
+    /// The default is 2048.
+    #[wasm_bindgen(js_name = "getDecodedValueCacheLimit")]
+    pub fn decoded_value_cache_limit(&self) -> usize {
+        self.doc.decoded_value_cache_limit()
+    }
+
+    /// Set how many lazily loaded container values handler reads may cache.
+    ///
+    /// The default is 2048. A larger finite limit trades memory for faster repeated
+    /// reads of large imported snapshots. Zero disables this cache. Lowering the
+    /// limit immediately evicts excess cached values without losing local edits.
+    ///
+    /// This counts cached values, not bytes or all document state: modified
+    /// containers and materialized tree state are outside this bound. Bulk reads
+    /// such as `doc.toJSON()` do not populate this cache.
+    ///
+    /// The setting is local to this document, is copied independently by forks,
+    /// and is not encoded in snapshots or updates. `limit` must be a finite
+    /// integer between 0 and 4294967295 (inclusive); Infinity is not supported.
+    #[wasm_bindgen(js_name = "setDecodedValueCacheLimit")]
+    pub fn set_decoded_value_cache_limit(&self, limit: f64) -> JsResult<()> {
+        if !limit.is_finite() || limit < 0.0 || limit.fract() != 0.0 || limit > u32::MAX as f64 {
+            return Err(JsError::new(
+                "Decoded value cache limit must be a finite integer between 0 and 4294967295",
+            )
+            .into());
+        }
+        self.doc.set_decoded_value_cache_limit(limit as usize);
+        Ok(())
+    }
+
     /// If two continuous local changes are within (<=) the interval(**in seconds**), they will be merged into one change.
     ///
     /// The default value is 1_000 seconds.
@@ -862,8 +941,13 @@ impl LoroDoc {
     /// doc.attach();
     /// text.insert(0, "Hi");
     /// ```
-    pub fn attach(&self) {
-        self.doc.attach();
+    ///
+    /// @throws When the latest version cannot be checked out, such as when a forged
+    /// update imported while detached is rejected by the state. The doc stays detached
+    /// and usable. It used to trap.
+    pub fn attach(&self) -> JsResult<()> {
+        self.doc.try_attach()?;
+        Ok(())
     }
 
     /// `detached` indicates that the `DocState` is not synchronized with the latest version of `OpLog`.
@@ -956,9 +1040,11 @@ impl LoroDoc {
     /// doc.checkoutToLatest();
     /// text.insert(0, "Hi");
     /// ```
+    ///
+    /// @throws When the latest version cannot be checked out, as `attach`.
     #[wasm_bindgen(js_name = "checkoutToLatest")]
     pub fn checkout_to_latest(&self) -> JsResult<()> {
-        self.doc.checkout_to_latest();
+        self.doc.try_checkout_to_latest()?;
         Ok(())
     }
 
@@ -1087,7 +1173,7 @@ impl LoroDoc {
 
         let from = ids_to_frontiers(from)?;
         let to = ids_to_frontiers(to)?;
-        let diff = self.doc.find_id_spans_between(&from, &to);
+        let diff = self.doc.try_find_id_spans_between(&from, &to)?;
         let obj = Object::new();
 
         js_sys::Reflect::set(&obj, &"retreat".into(), &id_span_vector_to_js(diff.retreat)).unwrap();
@@ -1522,8 +1608,8 @@ impl LoroDoc {
     /// Get the version vector of the current document state.
     ///
     /// If you checkout to a specific version, the version vector will change.
-    pub fn version(&self) -> VersionVector {
-        VersionVector(self.doc.state_vv())
+    pub fn version(&self) -> JsResult<VersionVector> {
+        Ok(VersionVector(self.doc.try_state_vv()?))
     }
 
     /// The doc only contains the history since this version
@@ -1645,6 +1731,12 @@ impl LoroDoc {
     ///
     /// @returns A byte array containing the exported data.
     ///
+    /// This export commits the current local transaction before producing bytes.
+    ///
+    /// Snapshot and update exports do not include remote updates that are still
+    /// waiting for missing causal dependencies. Use `exportPendingUpdates()` to
+    /// persist those updates separately.
+    ///
     /// @example
     /// ```ts
     /// import { LoroDoc, LoroText } from "loro-crdt";
@@ -1676,6 +1768,77 @@ impl LoroDoc {
         Ok(self.doc.export(export_mode)?)
     }
 
+    /// Export remote updates received through import APIs that are still waiting
+    /// for missing causal dependencies. These differ from uncommitted local operations.
+    ///
+    /// Returns `undefined` when no remote updates are pending. Ordinary snapshot
+    /// and update exports exclude these pending updates, so persist this result
+    /// as a separate sidecar to a normal snapshot. Export errors are thrown;
+    /// they are not returned as `undefined`.
+    ///
+    /// Restore the snapshot first, then pass the sidecar bytes to ordinary
+    /// `import()`. The restored updates remain pending until later imports supply
+    /// their real missing dependencies. This method only exports operations already
+    /// received; it cannot supply missing predecessors.
+    ///
+    /// This method is read-only: it does not consume pending updates, advance the
+    /// applied version vector/frontiers, emit document events, or commit a local
+    /// transaction. Uncommitted local operations are excluded. Ordinary snapshot
+    /// export still commits local operations as usual.
+    ///
+    /// Coordinate document mutations while collecting the snapshot and sidecar,
+    /// and persist them as one consistent checkpoint. The two export calls do not
+    /// form an atomic capture. Replace the saved checkpoint only after both exports
+    /// succeed. As part of that successful replacement, `undefined` means remove
+    /// any old pending sidecar. If either export throws, keep the previous checkpoint.
+    ///
+    /// This method does not define or advance a sync cursor or establish that the
+    /// document is synced. `undefined` only means no received remote updates are
+    /// currently pending.
+    ///
+    /// @example
+    /// ```ts
+    /// import { LoroDoc } from "loro-crdt";
+    ///
+    /// const source = new LoroDoc();
+    /// source.setPeerId("1");
+    /// source.getText("text").insert(0, "base|");
+    /// const baseSnapshot = source.export({ mode: "snapshot" });
+    /// const beforeA = source.oplogVersion();
+    /// source.getText("text").insert(5, "A");
+    /// const a = source.export({ mode: "update", from: beforeA });
+    /// const beforeB = source.oplogVersion();
+    /// source.getText("text").insert(6, "B");
+    /// const b = source.export({ mode: "update", from: beforeB });
+    ///
+    /// const doc = new LoroDoc();
+    /// doc.import(baseSnapshot);
+    /// doc.import(b); // A is missing, so B stays pending.
+    /// // Coordinate checkpoint collection and storage with document mutations.
+    /// let savedCheckpoint = {
+    ///   snapshot: doc.export({ mode: "snapshot" }),
+    ///   pending: doc.exportPendingUpdates(),
+    /// };
+    ///
+    /// const restored = new LoroDoc();
+    /// restored.import(savedCheckpoint.snapshot);
+    /// if (savedCheckpoint.pending !== undefined) restored.import(savedCheckpoint.pending);
+    /// console.assert(restored.getText("text").toString() === "base|");
+    /// restored.import(a);
+    /// console.assert(restored.getText("text").toString() === "base|AB");
+    ///
+    /// savedCheckpoint = {
+    ///   snapshot: restored.export({ mode: "snapshot" }),
+    ///   pending: restored.exportPendingUpdates(),
+    /// };
+    /// console.assert(savedCheckpoint.pending === undefined);
+    /// // After both exports succeed, replace the checkpoint and remove its old pending sidecar.
+    /// ```
+    #[wasm_bindgen(js_name = "exportPendingUpdates")]
+    pub fn export_pending_updates(&self) -> JsResult<Option<Vec<u8>>> {
+        Ok(self.doc.export_pending_updates()?)
+    }
+
     /// Export updates in the given range in JSON format.
     #[wasm_bindgen(js_name = "exportJsonUpdates", skip_typescript)]
     pub fn export_json_updates(
@@ -1696,11 +1859,11 @@ impl LoroDoc {
             temp_end_vv = Some(js_to_version_vector(end_vv)?);
             json_end_vv = &temp_end_vv.as_ref().unwrap().0;
         }
-        let json_schema = self.doc.export_json_updates(
+        let json_schema = self.doc.try_export_json_updates(
             json_start_vv,
             json_end_vv,
             with_peer_compression.unwrap_or(true),
-        );
+        )?;
 
         loro_json_schema_to_js_json_schema(json_schema)
     }
@@ -1789,6 +1952,16 @@ impl LoroDoc {
     ///
     /// It's more efficient than importing updates one by one.
     ///
+    /// A batch is not all-or-nothing. When an update fails on its own, for example
+    /// with `UsedOpID` or bytes that do not decode, this throws, but the other updates
+    /// are still imported and stay in the document. So an error does not mean that
+    /// nothing was applied, and it does not say which update failed. Use
+    /// `importBatchDetailed` to get the result of each update. An error leaves the
+    /// document unchanged only when the batch failed as a whole: an update whose
+    /// metadata does not decode (`decodeImportBlobMeta` throws for it) fails the batch
+    /// before anything is imported, and a failure of the final checkout, which applies
+    /// the batch to the state, rolls the whole batch back.
+    ///
     /// @example
     /// ```ts
     /// import { LoroDoc } from "loro-crdt";
@@ -1803,17 +1976,62 @@ impl LoroDoc {
     /// ```
     #[wasm_bindgen(js_name = "importBatch")]
     pub fn import_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> {
-        let data: Array = data.dyn_into()?;
-        let data = data
-            .iter()
-            .map(|x| {
-                let arr: Uint8Array = Uint8Array::new(&x);
-                arr.to_vec()
-            })
-            .collect::<Vec<_>>();
-
+        let data = js_binary_array_to_vec(data)?;
         let status = self.doc.import_batch(&data)?;
         Ok(import_status_to_js_value(status)?.into())
+    }
+
+    /// Import a batch of updates or snapshots and report what happened to each of them.
+    ///
+    /// It imports as `importBatch` does: any order, one state update and one event for
+    /// the whole batch. Where `importBatch` throws when an update fails, this returns
+    /// an `ImportBatchDetail`:
+    ///
+    /// - `blobs[i]` is the outcome of `data[i]`:
+    ///   - `{ type: "imported", status }`: the update is in the document. `status` is
+    ///     the `ImportStatus` of that update. Its `pending` ops wait for a dependency,
+    ///     which a later update of the same batch may have brought.
+    ///   - `{ type: "failed", error }`: the update failed on its own, and the others
+    ///     were imported without it. `error` is the message `import` would throw.
+    ///   - `{ type: "rolledBack" }`: see below.
+    /// - `status` is the batch as a whole: `success` is everything it imported, and
+    ///   `pending` is everything the document still waits for when the batch ends.
+    /// - `rollbackError` is `null` unless the whole batch was rolled back.
+    ///
+    /// The updates of a batch reach the document state together, in one final
+    /// checkout. When the state rejects it, such as a list insert past the end from a
+    /// forged update, the whole batch is rolled back: the document is as it was before
+    /// the call, and no event is emitted. `rollbackError` then holds the error, every
+    /// update that had imported is `rolledBack`, none is `imported`, and
+    /// `status.success` is empty. An update that failed on its own keeps its `failed`
+    /// entry. The checkout checks the batch as a whole and cannot say which update it
+    /// rejected: import the `rolledBack` ones one at a time to find it.
+    ///
+    /// Two differences from `importBatch`: an update whose metadata does not decode
+    /// (`decodeImportBlobMeta` throws for it) is `failed` and the others are imported,
+    /// where `importBatch` throws before it imports anything. When every update fails
+    /// that way, nothing is imported and the document is left as it was, including an
+    /// uncommitted local change. And a batch of one update is a plain `import`, which
+    /// the state checks at once, so its failure is `failed` and never a rollback.
+    ///
+    /// @example
+    /// ```ts
+    /// import { LoroDoc } from "loro-crdt";
+    ///
+    /// const doc = new LoroDoc();
+    /// doc.getText("text").insert(0, "Hello");
+    /// const updates = doc.export({ mode: "update" });
+    /// const doc2 = new LoroDoc();
+    /// const detail = doc2.importBatchDetailed([updates, new Uint8Array([1, 2, 3])]);
+    /// console.log(detail.blobs[0].type); // "imported"
+    /// console.log(detail.blobs[1].type); // "failed"
+    /// console.log(detail.rollbackError); // null
+    /// ```
+    #[wasm_bindgen(js_name = "importBatchDetailed")]
+    pub fn import_batch_detailed(&self, data: JsBinaryArray) -> JsResult<JsImportBatchDetail> {
+        let data = js_binary_array_to_vec(data)?;
+        let detail = self.doc.import_batch_detailed(&data)?;
+        Ok(import_batch_detail_to_js_value(detail)?.into())
     }
 
     /// Get the shallow json format of the document state.
@@ -2037,7 +2255,7 @@ impl LoroDoc {
         let borrow_mut = &self.doc;
         let oplog = borrow_mut.oplog().lock();
         let change = oplog
-            .get_change_at(id)
+            .try_get_change_at(id)?
             .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
         let change = ChangeMeta {
             lamport: change.lamport(),
@@ -2070,7 +2288,8 @@ impl LoroDoc {
         let peer_id = peer_id
             .parse()
             .map_err(|_| JsValue::from_str(ID_CONVERT_ERROR))?;
-        let Some(change) = oplog.get_change_with_lamport_lte(peer_id, lamport) else {
+        let change = oplog.try_get_change_with_lamport_lte(peer_id, lamport)?;
+        let Some(change) = change else {
             return Ok(JsValue::UNDEFINED.into());
         };
 
@@ -2104,7 +2323,7 @@ impl LoroDoc {
             serde_wasm_bindgen::Serializer::new().serialize_large_number_types_as_bigints(true);
 
         let change = oplog
-            .get_remote_change_at(id)
+            .try_get_remote_change_at(id)?
             .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
         let ops = change
             .ops()
@@ -2132,11 +2351,8 @@ impl LoroDoc {
     #[wasm_bindgen(js_name = "frontiersToVV")]
     pub fn frontiers_to_vv(&self, frontiers: Vec<JsID>) -> JsResult<VersionVector> {
         let frontiers = ids_to_frontiers(frontiers)?;
-        let borrow_mut = &self.doc;
-        let oplog = borrow_mut.oplog().lock();
-        oplog
-            .dag()
-            .frontiers_to_vv(&frontiers)
+        self.doc
+            .try_frontiers_to_vv(&frontiers)?
             .map(VersionVector)
             .ok_or_else(|| JsError::new("Frontiers not found").into())
     }
@@ -2155,7 +2371,7 @@ impl LoroDoc {
     /// ```
     #[wasm_bindgen(js_name = "vvToFrontiers")]
     pub fn vv_to_frontiers(&self, vv: &VersionVector) -> JsResult<JsIDs> {
-        let f = self.doc.oplog().lock().dag().vv_to_frontiers(&vv.0);
+        let f = self.doc.try_vv_to_frontiers(&vv.0)?;
         frontiers_to_ids(&f)
     }
 
@@ -2216,20 +2432,20 @@ impl LoroDoc {
     /// }
     /// ```
     pub fn getCursorPos(&self, cursor: &Cursor) -> JsResult<JsCursorQueryAns> {
-        let cursor = self.doc.query_pos(&cursor.pos);
-        let ans = match cursor {
+        let ans = match self.doc.try_get_cursor_pos(&cursor.pos) {
             Ok(ans) => ans,
-            Err(
-                CannotFindRelativePosition::ContainerDeleted
-                | CannotFindRelativePosition::IdNotFound,
-            ) => return Ok(JsValue::UNDEFINED.into()),
-            Err(CannotFindRelativePosition::HistoryCleared) => {
+            Err(loro_internal::LoroError::NotFoundError(msg))
+                if msg.contains("history is cleared") =>
+            {
                 console_warn!(
-                    "Cannot find cursor position of {:?} because the related history is cleared.",
-                    cursor
+                    "Cannot find cursor position because the related history is cleared: {msg}"
                 );
                 return Ok(JsValue::UNDEFINED.into());
             }
+            Err(loro_internal::LoroError::NotFoundError(_)) => {
+                return Ok(JsValue::UNDEFINED.into());
+            }
+            Err(err) => return Err(err.into()),
         };
 
         let obj = Object::new();
@@ -2266,7 +2482,7 @@ impl LoroDoc {
         let id = js_id_to_id(id)?;
         Ok(self
             .doc
-            .get_changed_containers_in(id, len)
+            .try_get_changed_containers_in(id, len)?
             .into_iter()
             .map(|cid| {
                 let v: JsValue = (&cid).into();
@@ -2852,7 +3068,7 @@ impl LoroText {
         };
         self.handler
             .update(text, options)
-            .map_err(|_| JsError::new("Update timeout").into())
+            .map_err(update_error_to_js)
     }
 
     /// Update the current text to the target text, the difference is calculated line by line.
@@ -2882,7 +3098,7 @@ impl LoroText {
         };
         self.handler
             .update_by_line(text, options)
-            .map_err(|_| JsError::new("Update timeout").into())
+            .map_err(update_error_to_js)
     }
 
     /// Insert the string at the given index (utf-16 index).
@@ -4734,6 +4950,53 @@ impl LoroMovableList {
         self.handler.get_last_editor_at(pos).map(peer_id_to_js)
     }
 
+    /// Id of the element visible at `pos`.
+    ///
+    /// The id is assigned when the element is inserted (`{ peer, lamport }`).
+    /// `move` and `set` do not change it.
+    ///
+    /// This is not the slot id a cursor anchors. `getCursor` anchors the list
+    /// item at a position (`{ peer, counter }`), which is what
+    /// `LoroList.getIdAt` returns. A move allocates a new list item and leaves
+    /// this element id in place.
+    ///
+    /// The ids are those of the elements visible in the current document
+    /// state: after `checkout`, while the document is detached, and after
+    /// importing a shallow snapshot. A container that is not attached to a
+    /// document has no element ids. An index past the end returns `undefined`.
+    /// This does not throw for an out-of-range index.
+    pub fn getElemIdAt(&self, pos: usize) -> JsResult<Option<JsIdLp>> {
+        match self.handler.get_elem_id_at(pos) {
+            Some(id) => Ok(Some(idlp_to_js(&id)?.into())),
+            None => Ok(None),
+        }
+    }
+
+    /// User index of the visible element `id`, or `undefined` when this state
+    /// does not contain it.
+    ///
+    /// `id` is an element id (`{ peer, lamport }`), not the slot id from
+    /// `getCursor` or `LoroList.getIdAt`. An unknown id and the id of an
+    /// element deleted at this version return `undefined`. A malformed id
+    /// throws a readable error.
+    pub fn getIndexOfElemId(&self, id: JsIdLp) -> JsResult<Option<usize>> {
+        Ok(self.handler.get_index_of_elem_id(js_to_idlp(id)?))
+    }
+
+    /// Element ids of the values visible in the current state, in user order.
+    ///
+    /// `getElemIds()[i]` is `getElemIdAt(i)`. A detached container returns
+    /// `[]`. These are element ids, not the slot ids `getCursor` anchors or
+    /// `LoroList.getIdAt` returns.
+    pub fn getElemIds(&self) -> JsResult<JsIdLps> {
+        let arr = Array::new();
+        for id in self.handler.get_elem_ids() {
+            arr.push(&idlp_to_js(&id)?);
+        }
+        let value: JsValue = arr.into();
+        Ok(value.into())
+    }
+
     /// Check if the container is deleted
     pub fn isDeleted(&self) -> bool {
         self.handler.is_deleted()
@@ -4963,7 +5226,8 @@ impl LoroTreeNode {
         LoroTree {
             handler: self.tree.clone(),
         }
-        .tree_node_to_js_obj(node, true)
+        .get_node_with_children(vec![node], true)
+        .map(|nodes| nodes.get(0))
     }
 
     // Using custom typescript for generic parameter on the returned node
@@ -5209,15 +5473,24 @@ impl LoroTree {
         resolve_meta: bool,
     ) -> JsResult<Array> {
         let ans = Array::new();
-        for v in value {
-            ans.push(&self.tree_node_to_js_obj(v, resolve_meta)?);
+        let mut pending = vec![(value, ans.clone())];
+        while let Some((nodes, output)) = pending.pop() {
+            let start = pending.len();
+            for mut node in nodes {
+                let obj = self.tree_node_to_shallow_js_obj(&node, resolve_meta)?;
+                let children = Array::new();
+                js_sys::Reflect::set(&obj, &"children".into(), &children)?;
+                output.push(&obj);
+                pending.push((std::mem::take(&mut node.children), children));
+            }
+            pending[start..].reverse();
         }
         Ok(ans)
     }
 
-    fn tree_node_to_js_obj(
+    fn tree_node_to_shallow_js_obj(
         &self,
-        v: TreeNodeWithChildren,
+        v: &TreeNodeWithChildren,
         resolve_meta: bool,
     ) -> JsResult<JsValue> {
         let id: JsValue = v.id.into();
@@ -5246,8 +5519,6 @@ impl LoroTree {
         } else {
             js_sys::Reflect::set(&obj, &"meta".into(), &map.into())?;
         }
-        let children = self.get_node_with_children(v.children, resolve_meta)?;
-        js_sys::Reflect::set(&obj, &"children".into(), &children)?;
         Ok(obj.into())
     }
 
@@ -5683,6 +5954,11 @@ impl UndoManager {
 
     /// Undo the last operation.
     ///
+    /// Consumes at most one history item, as defined by grouping and the merge
+    /// interval. Returns whether local operations were generated. A no-op item
+    /// is consumed and returns false without undoing earlier items. Use
+    /// `canUndo()` to check whether history remains.
+    ///
     /// Throws without changing the doc if the step would have to recreate a
     /// container of a type unknown to this version (created by a newer
     /// loro-crdt). That step, with every edit merged into it, is dropped and its
@@ -5694,6 +5970,10 @@ impl UndoManager {
     }
 
     /// Redo the last undone operation.
+    ///
+    /// Consumes at most one history item, including a no-op. Returns whether
+    /// local operations were generated. A false result does not imply that the
+    /// redo stack is empty; use `canRedo()` to check for remaining history.
     ///
     /// Throws like `undo` on steps that would recreate a container of an
     /// unknown type.
@@ -5780,17 +6060,6 @@ impl UndoManager {
             self.undo
                 .lock()
                 .set_on_push(Some(Box::new(move |kind, span, event| {
-                    let Some(inner_arc) = undo_inner.upgrade() else {
-                        return UndoItemMeta::new();
-                    };
-                    let count = {
-                        let manager = inner_arc.lock();
-                        match kind {
-                            UndoOrRedo::Undo => manager.undo_count(),
-                            UndoOrRedo::Redo => manager.redo_count(),
-                        }
-                    };
-                    drop(inner_arc);
                     let is_undo = JsValue::from_bool(matches!(kind, UndoOrRedo::Undo));
                     let counter_range = js_sys::Object::new();
                     js_sys::Reflect::set(
@@ -5829,21 +6098,23 @@ impl UndoManager {
                             drop_handler_clone.borrow_mut().take();
                             return;
                         };
-                        // Custom logic: log the undo count when operations are pushed
-                        let new_count = {
-                            let manager = manager_arc.lock();
-                            match kind {
-                                UndoOrRedo::Undo => manager.undo_count(),
-                                UndoOrRedo::Redo => manager.redo_count(),
-                            }
-                        };
                         let r = if let Some(e) = js_event.clone() {
                             on_push.call3(&is_undo, &counter_range, &e)
                         } else {
                             on_push.call2(&is_undo, &counter_range)
                         };
 
-                        if new_count > count {
+                        // The metadata belongs to the item this push created, which is on top
+                        // only while the top span equals the pushed span. A merged push extended
+                        // the previous item's span, and a later push put another item on top.
+                        let top_span = {
+                            let manager = manager_arc.lock();
+                            match kind {
+                                UndoOrRedo::Undo => manager.top_undo_span(),
+                                UndoOrRedo::Redo => manager.top_redo_span(),
+                            }
+                        };
+                        if top_span == Some(span) {
                             let mut undo_item_meta = UndoItemMeta::new();
                             match r {
                                 Ok(v) => {
@@ -6590,7 +6861,7 @@ interface LoroDoc {
      * });
      * ```
      */
-    toJsonWithReplacer(replacer: (key: string | index, value: Value | Container) => Value | Container | undefined): Value;
+    toJsonWithReplacer(replacer: (key: string | number, value: Value | Container) => Value | Container | undefined): Value;
 
     /**
      * Calculate the differences between two frontiers
@@ -6676,6 +6947,18 @@ export type Delta<T> =
  * The unique id of each operation.
  */
 export type OpId = { peer: PeerID, counter: number };
+
+/**
+ * Stable id of one movable-list element.
+ *
+ * Assigned when the element is inserted. `peer` is the decimal `PeerID`
+ * string (`${number}`). `getElemIdAt` and `getElemIds` return this type, and
+ * `getIndexOfElemId` accepts it. `move` and `set` do not change it.
+ *
+ * This is not the slot id a cursor anchors. That id is `OpId`
+ * (`{ peer, counter }`), which is what `LoroList.getIdAt` returns.
+ */
+export type ElemId = { peer: PeerID, lamport: number };
 
 /**
  * Change is a group of continuous operations
@@ -7073,6 +7356,37 @@ export type CounterSpan = { start: number, end: number };
 export type ImportStatus = {
   success: Map<PeerID, CounterSpan>,
   pending: Map<PeerID, CounterSpan> | null
+}
+
+/**
+ * What happened to one update of `LoroDoc.importBatchDetailed`.
+ *
+ * - `imported`: the update is in the document, with its own `ImportStatus`.
+ * - `failed`: the update failed on its own; `error` is the message `import` would throw.
+ * - `rolledBack`: the update imported, but the final checkout failed and the whole
+ *   batch was rolled back. The error is in `ImportBatchDetail.rollbackError`.
+ */
+export type ImportBlobOutcome =
+  | { type: "imported", status: ImportStatus }
+  | { type: "failed", error: string }
+  | { type: "rolledBack" };
+
+/**
+ * The result of `LoroDoc.importBatchDetailed`.
+ */
+export type ImportBatchDetail = {
+  /** One outcome per update, in the order they were passed. */
+  blobs: ImportBlobOutcome[],
+  /**
+   * The batch as a whole: `success` is everything it imported, and `pending` is
+   * everything the document still waits for when the batch ends.
+   */
+  status: ImportStatus,
+  /**
+   * The error of the final checkout when it failed and the whole batch was rolled
+   * back, otherwise `null`. When set, no update is `imported`.
+   */
+  rollbackError: string | null
 }
 
 export type Frontiers = OpId[];
@@ -7920,7 +8234,7 @@ interface EphemeralStoreWasm<T extends Value = Value> {
     set(key: string, value: T): void;
     get(key: string): T | undefined;
     getAllStates(): Record<string, T>;
-    removeOutdated();
+    removeOutdated(): void;
     subscribeLocalUpdates(f: EphemeralLocalListener): () => void;
     subscribe(f: EphemeralListener): () => void;
 }

@@ -14,7 +14,8 @@ use std::sync::Arc;
 use tracing::trace_span;
 
 use self::change_store::iter::MergedChangeIter;
-use self::pending_changes::{PendingChanges, PendingChangesRollback};
+pub(crate) use self::pending_changes::PendingChanges;
+use self::pending_changes::PendingChangesRollback;
 use super::arena::{SharedArena, SharedArenaRollback};
 use crate::change::{get_sys_timestamp, Change, Lamport, Timestamp};
 use crate::configure::Configure;
@@ -38,6 +39,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 pub use self::loro_dag::{AppDag, AppDagNode, FrontiersNotIncluded};
+pub(crate) use change_store::encode_change_block;
 pub use change_store::{BlockChangeRef, ChangeStore};
 
 /// [OpLog] store all the ops i.e. the history.
@@ -74,6 +76,15 @@ pub(crate) struct ImportRollback {
     /// Movable-list `Move`/`Set` element references inserted in this scope and not
     /// validated yet (`OpLog::validate_movable_list_elem_refs_in_import_scope`).
     movable_list_refs: Vec<MovableListElemRef>,
+    /// Text `StyleEnd` ops inserted in this scope whose `StyleStart` is not the
+    /// previous op of the same change, not validated yet
+    /// (`OpLog::validate_style_end_anchors_in_import_scope`).
+    style_end_refs: Vec<StyleEndRef>,
+}
+
+struct StyleEndRef {
+    container: ContainerIdx,
+    op_id: ID,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +105,7 @@ struct MovableListElemRef {
 pub(crate) struct ImportChangesPreflight {
     pub applies_to_dag: bool,
     pub has_deps_before_shallow_root: bool,
+    /// Attached: state apply can reject. Detached: element validation can reject.
     pub needs_state_apply_rollback: bool,
 }
 
@@ -131,7 +143,7 @@ pub(crate) enum CriticalVersionSearch {
     Unknown,
 }
 
-/// The replay base [`OpLog::iter_from_replay_base_causally`] chose.
+/// The replay base [`OpLog::try_iter_from_replay_base_causally`] chose.
 #[derive(Debug)]
 pub(crate) struct ReplayBase {
     pub vv: VersionVector,
@@ -159,6 +171,29 @@ pub(crate) fn state_apply_can_reject(ty: ContainerType) -> bool {
             | ContainerType::Text
             | ContainerType::Tree
     )
+}
+
+/// Detached imports do not apply state. Only Move/Set element validation and
+/// style end anchor validation can reject after adding history; an enclosing
+/// batch still owns its full scope.
+pub(super) fn import_op_can_reject(op: &crate::op::Op, detached: bool) -> bool {
+    if detached {
+        match op.container.get_type() {
+            ContainerType::MovableList => matches!(
+                op.content,
+                InnerContent::List(
+                    list_op::InnerListOp::Move { .. } | list_op::InnerListOp::Set { .. }
+                )
+            ),
+            ContainerType::Text => matches!(
+                op.content,
+                InnerContent::List(list_op::InnerListOp::StyleEnd)
+            ),
+            _ => false,
+        }
+    } else {
+        state_apply_can_reject(op.container.get_type())
+    }
 }
 
 impl OpLog {
@@ -251,7 +286,7 @@ impl OpLog {
     /// ops. Local ops are always visible (never behind the shallow root), so the
     /// visible count grows by exactly `delta`. This avoids a per-op full
     /// recompute via [`Self::calc_visible_op_count`], which iterates the version
-    /// vectors and heap-allocates an `im::HashMap` iterator on every call.
+    /// vectors and heap-allocates an `imbl::HashMap` iterator on every call.
     #[inline]
     pub(crate) fn inc_visible_op_count(&self, delta: usize) {
         self.visible_op_count
@@ -295,6 +330,17 @@ impl OpLog {
         Some(ans)
     }
 
+    pub fn try_get_change_with_lamport_lte(
+        &self,
+        peer: PeerID,
+        lamport: Lamport,
+    ) -> Result<Option<BlockChangeRef>, LoroError> {
+        self.check_history_parsable()?;
+        let change = self.get_change_with_lamport_lte(peer, lamport);
+        self.check_history_parsable()?;
+        Ok(change)
+    }
+
     pub fn get_timestamp_of_version(&self, f: &Frontiers) -> Timestamp {
         let mut timestamp = Timestamp::default();
         for id in f.iter() {
@@ -306,9 +352,11 @@ impl OpLog {
         timestamp
     }
 
+    /// No history, not even pending changes: a snapshot import may replace
+    /// this op log wholesale.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.dag.is_empty() && self.arena.can_import_snapshot()
+        self.dag.is_empty() && self.pending_changes.is_empty()
     }
 
     /// This is the **only** place to update the `OpLog.changes`
@@ -336,7 +384,33 @@ impl OpLog {
         }
         self.register_container_and_parent_link(&change);
         if let Some(rollback) = self.import_rollback.as_mut() {
+            let mut prev_op: Option<&crate::op::Op> = None;
             for op in change.ops.iter() {
+                let prev = prev_op.replace(op);
+                if op.container.get_type() == ContainerType::Text
+                    && matches!(
+                        op.content,
+                        InnerContent::List(list_op::InnerListOp::StyleEnd)
+                    )
+                {
+                    // Honest peers emit the `StyleStart` right before its `StyleEnd`,
+                    // so this is the common case and needs no history lookup.
+                    let paired = prev.is_some_and(|p| {
+                        p.container == op.container
+                            && p.counter + 1 == op.counter
+                            && matches!(
+                                p.content,
+                                InnerContent::List(list_op::InnerListOp::StyleStart { .. })
+                            )
+                    });
+                    if !paired {
+                        rollback.style_end_refs.push(StyleEndRef {
+                            container: op.container,
+                            op_id: ID::new(change.id.peer, op.counter),
+                        });
+                    }
+                    continue;
+                }
                 if op.container.get_type() != ContainerType::MovableList {
                     continue;
                 }
@@ -371,13 +445,24 @@ impl OpLog {
     }
 
     pub(crate) fn begin_import_rollback_with_arena(&mut self, arena: SharedArenaRollback) {
+        let old_vv = Arc::new(self.vv().clone());
+        self.begin_import_rollback_with_version(arena, old_vv);
+    }
+
+    /// Share the attached import's existing version snapshot with both journals.
+    pub(crate) fn begin_import_rollback_with_version(
+        &mut self,
+        arena: SharedArenaRollback,
+        old_vv: Arc<VersionVector>,
+    ) {
         debug_assert!(self.import_rollback.is_none());
-        self.dag.begin_import_rollback();
+        self.dag.begin_import_rollback(old_vv.clone());
         self.import_rollback = Some(ImportRollback {
             arena,
-            change_store: ChangeStoreRollback::new(self.vv().clone()),
+            change_store: ChangeStoreRollback::new(old_vv),
             pending: Default::default(),
             movable_list_refs: Vec::new(),
+            style_end_refs: Vec::new(),
         });
     }
 
@@ -413,14 +498,18 @@ impl OpLog {
         }
     }
 
-    pub(crate) fn preflight_import_changes(&self, changes: &[Change]) -> ImportChangesPreflight {
+    pub(crate) fn preflight_import_changes(
+        &self,
+        changes: &[Change],
+        detached: bool,
+    ) -> Result<ImportChangesPreflight, LoroError> {
         let mut ans = ImportChangesPreflight::default();
         for change in changes {
             if change.ctr_end() <= self.vv().get(&change.id.peer).copied().unwrap_or(0) {
                 continue;
             }
 
-            if self.dag.import_deps_before_shallow_root(&change.deps) {
+            if self.dag.try_import_deps_before_shallow_root(&change.deps)? {
                 ans.has_deps_before_shallow_root = true;
                 continue;
             }
@@ -430,14 +519,14 @@ impl OpLog {
             if change
                 .ops
                 .iter()
-                .any(|op| state_apply_can_reject(op.container.get_type()))
+                .any(|op| import_op_can_reject(op, detached))
             {
                 ans.needs_state_apply_rollback = true;
             }
 
             if self
                 .dag
-                .get_change_lamport_from_deps(&change.deps)
+                .try_get_change_lamport_from_deps(&change.deps)?
                 .is_some()
             {
                 ans.applies_to_dag = true;
@@ -451,24 +540,24 @@ impl OpLog {
         // small sync/import workloads.
         //
         // Scan pending last, and only when it can still change the answer:
-        // `has_state_apply_rollback_ops` walks every parked change and every op in
+        // `has_import_rollback_ops` walks every parked change and every op in
         // it, while a blob that only parks (deps not here yet) leaves
         // `applies_to_dag` false. Evaluating it eagerly made a batch of N
         // out-of-order blobs quadratic, since each blob re-scanned the pending set
         // the earlier blobs had grown.
         if ans.applies_to_dag
             && !ans.needs_state_apply_rollback
-            && self.pending_changes.has_state_apply_rollback_ops()
+            && self.pending_changes.has_import_rollback_ops(detached)
         {
             ans.needs_state_apply_rollback = true;
         }
 
         #[cfg(test)]
-        if ans.applies_to_dag {
+        if ans.applies_to_dag && !detached {
             ans.needs_state_apply_rollback = true;
         }
 
-        ans
+        Ok(ans)
     }
 
     /// Undo the open import rollback scope, including the arena.
@@ -583,6 +672,14 @@ impl OpLog {
     /// - Return Err(LoroError::UsedOpID) when the change's id is occupied
     /// - Return Err(LoroError::DecodeError) when the change's deps are missing
     pub(crate) fn import_local_change(&mut self, change: Change) -> Result<(), LoroError> {
+        // Checked when the transaction starts, and imports are rejected until it ends.
+        debug_assert_eq!(
+            self.pending_changes
+                .last_parked_at_or_after(change.id.peer, change.id.counter),
+            None,
+            "local change {} under parked history",
+            change.id,
+        );
         self.insert_new_change(change, true);
         Ok(())
     }
@@ -617,7 +714,10 @@ impl OpLog {
 
     /// Ensure the new change is greater than the last peer's id and the counter is continuous.
     ///
-    /// It can be false when users use detached editing mode and use a custom peer id.
+    /// It can be false when users use detached editing mode and use a custom peer id, or
+    /// in any mode when parked changes hold or wait for the ids of `peer` from `counter`
+    /// on. Such a write would fork the history they were written on, and their import
+    /// later corrupts the DAG. See `context/import-peer-id-reuse.md`.
     // This method might be slow and can be optimized if needed in the future.
     pub(crate) fn check_change_greater_than_last_peer_id(
         &self,
@@ -625,6 +725,14 @@ impl OpLog {
         counter: Counter,
         deps: &Frontiers,
     ) -> Result<(), LoroError> {
+        if let Some(last_counter) = self.pending_changes.last_parked_at_or_after(peer, counter) {
+            return Err(LoroError::ConcurrentOpsWithSamePeerID {
+                peer,
+                last_counter,
+                current: counter,
+            });
+        }
+
         if counter == 0 {
             return Ok(());
         }
@@ -715,6 +823,13 @@ impl OpLog {
         self.change_store.get_change(id)
     }
 
+    pub fn try_get_change_at(&self, id: ID) -> Result<Option<BlockChangeRef>, LoroError> {
+        self.check_history_parsable()?;
+        let change = self.get_change_at(id);
+        self.check_history_parsable()?;
+        Ok(change)
+    }
+
     pub(crate) fn set_uncommitted_change(&mut self, change: Change) {
         self.uncommitted_change = Some(change);
     }
@@ -749,11 +864,19 @@ impl OpLog {
         Some(convert_change_to_remote(&self.arena, &change))
     }
 
+    pub fn try_get_remote_change_at(
+        &self,
+        id: ID,
+    ) -> Result<Option<Change<RemoteOp<'static>>>, LoroError> {
+        let change = self.try_get_change_at(id)?;
+        Ok(change.map(|change| convert_change_to_remote(&self.arena, &change)))
+    }
+
     pub(crate) fn import_unknown_lamport_pending_changes(
         &mut self,
         remote_changes: Vec<Change>,
         would_affect: Option<&mut crate::version::VersionRange>,
-    ) -> crate::version::VersionRange {
+    ) -> loro_common::LoroResult<(crate::version::VersionRange, bool)> {
         self.extend_pending_changes_with_unknown_lamport(remote_changes, would_affect)
     }
 
@@ -792,33 +915,43 @@ impl OpLog {
         self.change_store.export_blocks_in_range(spans, w)
     }
 
-    pub(crate) fn fork_changes_up_to(&self, frontiers: &Frontiers) -> Option<Bytes> {
-        let vv = self.dag.frontiers_to_vv(frontiers)?;
-        Some(
-            self.change_store
-                .fork_changes_up_to(self.dag.shallow_since_vv(), frontiers, &vv),
-        )
+    pub(crate) fn fork_changes_up_to(
+        &self,
+        frontiers: &Frontiers,
+    ) -> Result<Option<Bytes>, LoroError> {
+        let Some(vv) = self.dag.try_frontiers_to_vv(frontiers)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.change_store.fork_changes_up_to(
+            self.dag.shallow_since_vv(),
+            frontiers,
+            &vv,
+        )?))
     }
 
     #[inline(always)]
-    pub(crate) fn decode(&mut self, data: ParsedHeaderAndBody) -> Result<ImportStatus, LoroError> {
-        decode_oplog(self, data)
+    pub(crate) fn decode(
+        &mut self,
+        data: ParsedHeaderAndBody,
+        values: ImportedValues,
+    ) -> Result<ImportStatus, LoroError> {
+        decode_oplog(self, data, values)
     }
 
     /// Containers that have at least one op inside `spans`.
     ///
     /// Only `op.container` is needed, so this scans the borrowed changes
     /// directly instead of materializing a cloned RichOp per op.
-    pub(crate) fn containers_in_spans(
+    pub(crate) fn try_containers_in_spans(
         &self,
         spans: impl Iterator<Item = IdSpan>,
-    ) -> FxHashSet<ContainerIdx> {
+    ) -> Result<FxHashSet<ContainerIdx>, LoroError> {
         let mut containers = FxHashSet::default();
         // Consecutive ops overwhelmingly share a container; skip the hash
         // probe when it hasn't changed.
         let mut last_container = None;
         for span in spans {
-            for change in self.change_store.iter_changes(span) {
+            for change in self.change_store.try_iter_changes(span)? {
                 let start_counter = span.counter.min().max(change.id.counter);
                 let end_counter = span.counter.norm_end();
                 let start = change
@@ -838,7 +971,7 @@ impl OpLog {
             }
         }
 
-        containers
+        Ok(containers)
     }
 
     /// For `to ⊇ from`: the old-parent frontiers of every entry change of the
@@ -863,11 +996,11 @@ impl OpLog {
         from: &VersionVector,
         from_frontiers: &Frontiers,
         to: &VersionVector,
-    ) -> Option<Vec<Frontiers>> {
+    ) -> Result<Option<Vec<Frontiers>>, LoroError> {
         let mut uncovered = Vec::new();
         for (peer, span) in from.diff(to).forward.iter() {
             let id_span = IdSpan::new(*peer, span.start, span.end);
-            for change in self.change_store.iter_changes(id_span) {
+            for change in self.change_store.try_iter_changes(id_span)? {
                 let start = change.id.counter.max(span.start);
                 let parents = if start > change.id.counter {
                     // The change straddles `from`; the new suffix only has
@@ -896,14 +1029,16 @@ impl OpLog {
                     continue;
                 }
 
-                let parents_vv = self.dag.frontiers_to_vv(&parents)?;
+                let Some(parents_vv) = self.dag.try_frontiers_to_vv(&parents)? else {
+                    return Ok(None);
+                };
                 if !parents_vv.includes_vv(from) {
                     uncovered.push(parents);
                 }
             }
         }
 
-        Some(uncovered)
+        Ok(Some(uncovered))
     }
 
     /// Decide whether an import whose new region `to − from` is concurrent
@@ -931,11 +1066,13 @@ impl OpLog {
         from: &VersionVector,
         to: &VersionVector,
         entry_parents: &[Frontiers],
-    ) -> Option<FxHashSet<ContainerIdx>> {
+    ) -> Result<Option<FxHashSet<ContainerIdx>>, LoroError> {
         // ⋂ Events(parents) as a version vector: per-peer minimum.
         let mut causal_past = from.clone();
         for parents in entry_parents {
-            let parents_vv = self.dag.frontiers_to_vv(parents)?;
+            let Some(parents_vv) = self.dag.try_frontiers_to_vv(parents)? else {
+                return Ok(None);
+            };
             causal_past.retain(|peer, end| {
                 let bound = parents_vv.get(peer).copied().unwrap_or(0);
                 *end = (*end).min(bound);
@@ -949,25 +1086,25 @@ impl OpLog {
         // that trimmed history we cannot see which containers it touched, so
         // the decision has to stay with the DAG.
         if !causal_past.includes_vv(&self.dag.shallow_since_vv().to_vv()) {
-            return None;
+            return Ok(None);
         }
 
         let concurrent_old = causal_past.diff(from).forward;
-        let old_containers = self.containers_in_spans(
+        let old_containers = self.try_containers_in_spans(
             concurrent_old
                 .iter()
                 .map(|(peer, span)| IdSpan::new(*peer, span.start, span.end)),
-        );
+        )?;
         if old_containers.is_empty() {
-            return Some(old_containers);
+            return Ok(Some(old_containers));
         }
 
         let new_region = from.diff(to).forward;
-        let new_containers = self.containers_in_spans(
+        let new_containers = self.try_containers_in_spans(
             new_region
                 .iter()
                 .map(|(peer, span)| IdSpan::new(*peer, span.start, span.end)),
-        );
+        )?;
         let harmless = old_containers
             .iter()
             .filter(|idx| new_containers.contains(idx))
@@ -977,7 +1114,7 @@ impl OpLog {
                 ContainerType::Counter => true,
                 _ => false,
             });
-        harmless.then_some(old_containers)
+        Ok(harmless.then_some(old_containers))
     }
 
     /// The latest critical version below `from ∩ to`: the greatest causally
@@ -1005,31 +1142,42 @@ impl OpLog {
     /// that moves its peer's cut into it. The scan is thus bounded by the
     /// replay it enables, which walks the same region and computes the same
     /// contexts, so it needs no budget of its own.
+    #[cfg(test)]
     pub(crate) fn latest_critical_version_below_meet(
         &self,
         from: &VersionVector,
         to: &VersionVector,
         merged: &VersionVector,
     ) -> CriticalVersionSearch {
+        self.try_latest_critical_version_below_meet(from, to, merged)
+            .unwrap()
+    }
+
+    pub(crate) fn try_latest_critical_version_below_meet(
+        &self,
+        from: &VersionVector,
+        to: &VersionVector,
+        merged: &VersionVector,
+    ) -> Result<CriticalVersionSearch, LoroError> {
         use CriticalVersionSearch::*;
 
         // An intersection of two causally closed sets is causally closed, so
         // `min(from, to)` is a version, and it is the meet of the two.
         let mut v = from.intersection(to);
         if v.is_empty() {
-            return NoneBelowMeet;
+            return Ok(NoneBelowMeet);
         }
 
         let mut pending: Vec<IdSpan> = v.diff_iter(merged).1.collect();
         while let Some(span) = pending.pop() {
-            for change in self.change_store.iter_changes(span) {
+            for change in self.change_store.try_iter_changes(span)? {
                 // The context of the change's first op above `v`, as
                 // `iter_from_replay_base_causally` computes it for the
                 // replay: the recorded deps plus the same-peer prefix.
-                let Some(mut ctx) = self.dag.frontiers_to_vv(&change.deps) else {
+                let Some(mut ctx) = self.dag.try_frontiers_to_vv(&change.deps)? else {
                     // The deps reach below trimmed history; nothing can be
                     // proved from here.
-                    return Unknown;
+                    return Ok(Unknown);
                 };
                 let cut = v.get(&change.id.peer).copied().unwrap_or(0);
                 let first_above = change.id.counter.max(cut);
@@ -1039,14 +1187,14 @@ impl OpLog {
                     let above = v.clone();
                     v.intersect_with(&ctx);
                     if v.is_empty() {
-                        return NoneBelowMeet;
+                        return Ok(NoneBelowMeet);
                     }
                     pending.extend(v.diff_iter(&above).1);
                 }
             }
         }
 
-        Found(v)
+        Ok(Found(v))
     }
 
     /// Iterates causally over all changes between the replay base (the meet
@@ -1070,6 +1218,8 @@ impl OpLog {
     /// every container with an op in the concurrent old history: the diff
     /// calculator resolves those from history and treats them as "source not
     /// in op context", and may trust `from` as the base for everything else.
+    // Production replays go through the fallible or filtered entry points.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn iter_from_replay_base_causally(
         &self,
@@ -1087,10 +1237,13 @@ impl OpLog {
                 ),
             > + '_,
     ) {
-        self.iter_from_replay_base_causally_filtered(from, from_frontiers, to, to_frontiers, None)
+        let (base, iter) = self
+            .try_iter_from_replay_base_causally(from, from_frontiers, to, to_frontiers)
+            .unwrap();
+        (base, iter.map(Result::unwrap))
     }
 
-    /// Filter yielded changes before materializing their complete causal context.
+    /// Filter unrelated changes before materializing their version vectors.
     #[allow(clippy::type_complexity)]
     pub(crate) fn iter_from_replay_base_causally_filtered(
         &self,
@@ -1109,6 +1262,87 @@ impl OpLog {
                 ),
             > + '_,
     ) {
+        let (base, iter) = self
+            .try_iter_from_replay_base_causally_filtered(
+                from,
+                from_frontiers,
+                to,
+                to_frontiers,
+                container_filter,
+            )
+            .unwrap();
+        (base, iter.map(Result::unwrap))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn try_iter_from_replay_base_causally(
+        &self,
+        from: &VersionVector,
+        from_frontiers: &Frontiers,
+        to: &VersionVector,
+        to_frontiers: &Frontiers,
+    ) -> Result<
+        (
+            ReplayBase,
+            impl Iterator<
+                    Item = Result<
+                        (
+                            BlockChangeRef,
+                            (Counter, Counter),
+                            Rc<RefCell<VersionVector>>,
+                        ),
+                        LoroError,
+                    >,
+                > + '_,
+        ),
+        LoroError,
+    > {
+        self.try_iter_from_replay_base_causally_filtered(
+            from,
+            from_frontiers,
+            to,
+            to_frontiers,
+            None,
+        )
+    }
+
+    /// `from` must be exactly the vv of `from_frontiers`: it can end up in the DAG as a node's
+    /// vv, see `context/memory-analysis.md`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn try_iter_from_replay_base_causally_filtered(
+        &self,
+        from: &VersionVector,
+        from_frontiers: &Frontiers,
+        to: &VersionVector,
+        to_frontiers: &Frontiers,
+        container_filter: Option<ContainerIdx>,
+    ) -> Result<
+        (
+            ReplayBase,
+            impl Iterator<
+                    Item = Result<
+                        (
+                            BlockChangeRef,
+                            (Counter, Counter),
+                            Rc<RefCell<VersionVector>>,
+                        ),
+                        LoroError,
+                    >,
+                > + '_,
+        ),
+        LoroError,
+    > {
+        // `from` is written into `AppDagNode::vv` when the replay base is `from_frontiers`.
+        // Resolve without `try_frontiers_to_vv`: that loads every ancestor into the DAG, and
+        // the cold-import tests assert those nodes stay unloaded. A truncated or unloaded
+        // block cannot be checked here; the read below returns that error.
+        #[cfg(debug_assertions)]
+        if let Some(resolved) = self.dag.debug_vv_of_frontiers(from_frontiers) {
+            debug_assert!(
+                from == &resolved,
+                "`from` must be the version vector of `from_frontiers`: from={from:?} frontiers={from_frontiers:?} resolved={resolved:?}"
+            );
+        }
         let mut merged_vv = from.clone();
         merged_vv.merge(to);
         loro_common::debug!("to_frontiers={:?} vv={:?}", &to_frontiers, to);
@@ -1120,10 +1354,10 @@ impl OpLog {
             // to a critical version; with container knowledge we can often
             // prove the concurrency harmless and replay from `from`
             // without touching the DAG at all.
-            if let Some(entry_parents) = self.uncovered_entry_parents(from, from_frontiers, to) {
+            if let Some(entry_parents) = self.uncovered_entry_parents(from, from_frontiers, to)? {
                 if !entry_parents.is_empty() {
                     if let Some(containers) =
-                        self.register_only_concurrency(from, to, &entry_parents)
+                        self.register_only_concurrency(from, to, &entry_parents)?
                     {
                         concurrent_containers = Some(containers);
                         register_only_base = Some(from_frontiers.clone());
@@ -1135,7 +1369,8 @@ impl OpLog {
         let (meet, mut diff_mode) = if let Some(base) = register_only_base {
             (MeetAsBase::Valid(base), DiffMode::ImportGreaterUpdates)
         } else {
-            self.dag.find_meet_and_mode(from_frontiers, to_frontiers)
+            self.dag
+                .try_find_meet_and_mode(from_frontiers, to_frontiers)?
         };
         if diff_mode == DiffMode::Checkout && to > from {
             diff_mode = DiffMode::Import;
@@ -1155,9 +1390,9 @@ impl OpLog {
                     #[cfg(test)]
                     CRITICAL_BASE_FALLBACK_COUNT.with(|c| c.set(c.get() + 1));
                     self.dag
-                        .latest_single_head_critical_version(from_frontiers, to_frontiers)
+                        .try_latest_single_head_critical_version(from_frontiers, to_frontiers)
                 };
-                match self.latest_critical_version_below_meet(from, to, &merged_vv) {
+                match self.try_latest_critical_version_below_meet(from, to, &merged_vv)? {
                     CriticalVersionSearch::Found(v) => {
                         // Only replay from the version whose criticality was
                         // proved. A shallow doc cannot replay from below its
@@ -1168,17 +1403,18 @@ impl OpLog {
                         // against) — a version that fails to round-trip
                         // through frontiers is not one. Both are left to the
                         // descent, as before.
-                        let f = self.dag.vv_to_frontiers(&v);
+                        let f = self.dag.try_vv_to_frontiers(&v)?;
                         let seed = self
                             .dag
-                            .frontiers_to_vv(self.dag.shallow_since_frontiers())
+                            .try_frontiers_to_vv(self.dag.shallow_since_frontiers())?
                             .unwrap();
-                        if v.includes_vv(&seed) && self.dag.frontiers_to_vv(&f).as_ref() == Some(&v)
+                        if v.includes_vv(&seed)
+                            && self.dag.try_frontiers_to_vv(&f)?.as_ref() == Some(&v)
                         {
                             replay_base_is_critical = true;
                             f
                         } else {
-                            descend()
+                            descend()?
                         }
                     }
                     CriticalVersionSearch::NoneBelowMeet => {
@@ -1189,74 +1425,116 @@ impl OpLog {
                         // walk.
                         Frontiers::default()
                     }
-                    CriticalVersionSearch::Unknown => descend(),
+                    CriticalVersionSearch::Unknown => descend()?,
                 }
             }
         };
 
-        let mut replay_base_vv = self.dag.frontiers_to_vv(&replay_base_frontiers).unwrap();
+        // The caller already knows the vv of `from`. Resolving it again walks to the root on a
+        // document that was just opened. Empty frontiers cost nothing to resolve, and keep a
+        // zero counter in `from` from making the empty base look non-empty below.
+        let mut replay_base_vv =
+            if !from_frontiers.is_empty() && &replay_base_frontiers == from_frontiers {
+                from.clone()
+            } else {
+                self.dag
+                    .try_frontiers_to_vv(&replay_base_frontiers)?
+                    .unwrap()
+            };
         replay_base_is_critical |= replay_base_vv.is_empty();
+        if !replay_base_is_critical && from > to && &replay_base_vv == to {
+            // A retreat's target is critical when every retreated change
+            // covers it: the entry check with the roles swapped (spec L14).
+            replay_base_is_critical = self
+                .uncovered_entry_parents(to, to_frontiers, from)?
+                .is_some_and(|uncovered| uncovered.is_empty());
+        }
         if !replay_base_vv.includes_vv(&shallow_since_vv) {
             // The replay base cannot point before shallow history because those
             // ops are no longer available to the causal iterator.
             replay_base_frontiers = self.dag.shallow_since_frontiers().clone();
             replay_base_vv = self
                 .dag
-                .frontiers_to_vv(&replay_base_frontiers)
+                .try_frontiers_to_vv(&replay_base_frontiers)?
                 .unwrap_or(shallow_since_vv);
             replay_base_is_critical = false;
         }
 
+        // Set after the shallow adjustment above: only then does `replay_base_vv` still
+        // describe `from_frontiers`.
+        let known_base =
+            (&replay_base_frontiers == from_frontiers).then(|| replay_base_frontiers.clone());
+
         // go from the replay base to merged_vv
         let diff = replay_base_vv.diff(&merged_vv).forward;
-        let mut iter = self.dag.iter_causal(replay_base_frontiers, diff);
+        let mut iter = crate::dag::DagCausalIter::try_new(&self.dag, replay_base_frontiers, diff)?;
         let mut node = iter.next();
         let mut cur_cnt = 0;
         let vv = Rc::new(RefCell::new(VersionVector::default()));
-        (
+        Ok((
             ReplayBase {
                 vv: replay_base_vv.clone(),
                 diff_mode,
                 is_critical: replay_base_is_critical,
                 concurrent_containers,
             },
-            std::iter::from_fn(move || loop {
-                if let Some(inner) = &node {
-                    let dag_node = inner.data.clone();
-                    let peer = inner.data.peer;
-                    let cnt = inner
-                        .data
-                        .cnt
-                        .max(cur_cnt)
-                        .max(replay_base_vv.get(&peer).copied().unwrap_or(0));
-                    let dag_node_end = (inner.data.cnt + inner.data.len as Counter)
-                        .min(merged_vv.get(&peer).copied().unwrap_or(0));
-                    let change = self.change_store.get_change(ID::new(peer, cnt)).unwrap();
+            std::iter::from_fn(move || {
+                let result = (|| -> Result<_, LoroError> {
+                    loop {
+                        if let Some(inner) = &node {
+                            let dag_node = inner.data.clone();
+                            let peer = inner.data.peer;
+                            let cnt = inner
+                                .data
+                                .cnt
+                                .max(cur_cnt)
+                                .max(replay_base_vv.get(&peer).copied().unwrap_or(0));
+                            let dag_node_end = (inner.data.cnt + inner.data.len as Counter)
+                                .min(merged_vv.get(&peer).copied().unwrap_or(0));
+                            let change = match self.change_store.get_change(ID::new(peer, cnt)) {
+                                Some(change) => change,
+                                None => {
+                                    self.check_history_parsable()?;
+                                    panic!("DAG node must have a change");
+                                }
+                            };
 
-                    if change.ctr_end() < dag_node_end {
-                        cur_cnt = change.ctr_end();
-                    } else {
-                        node = iter.next();
-                        cur_cnt = 0;
+                            if change.ctr_end() < dag_node_end {
+                                cur_cnt = change.ctr_end();
+                            } else {
+                                node = iter.next();
+                                cur_cnt = 0;
+                            }
+
+                            if container_filter
+                                .is_some_and(|idx| !change.ops.iter().any(|op| op.container == idx))
+                            {
+                                continue;
+                            }
+                            let mut inner_vv = vv.borrow_mut();
+                            inner_vv.clear();
+                            if known_base.as_ref() == Some(&dag_node.deps) {
+                                self.dag.seed_vv_of_deps(&dag_node, &replay_base_vv)?;
+                            }
+                            let causal_vv = self.dag.try_ensure_vv_for(&dag_node)?;
+                            inner_vv.extend_to_include_vv(causal_vv.iter());
+                            inner_vv.extend_to_include_end_id(change.id);
+
+                            return Ok(Some((change, (cnt, dag_node_end), vv.clone())));
+                        } else {
+                            return Ok(None);
+                        }
                     }
-
-                    if container_filter
-                        .is_some_and(|idx| !change.ops.iter().any(|op| op.container == idx))
-                    {
-                        continue;
+                })();
+                match result {
+                    Ok(item) => item.map(Ok),
+                    Err(err) => {
+                        node = None;
+                        Some(Err(err))
                     }
-                    let mut inner_vv = vv.borrow_mut();
-                    inner_vv.clear();
-                    let causal_vv = self.dag.ensure_vv_for(&dag_node);
-                    inner_vv.extend_to_include_vv(causal_vv.iter());
-                    inner_vv.extend_to_include_end_id(change.id);
-
-                    return Some((change, (cnt, dag_node_end), vv.clone()));
-                } else {
-                    return None;
                 }
             }),
-        )
+        ))
     }
 
     pub fn len_changes(&self) -> usize {
@@ -1328,6 +1606,66 @@ impl OpLog {
         ))
     }
 
+    /// Run every op reference check of the open import rollback scope:
+    /// [`Self::validate_style_end_anchors_in_import_scope`] and
+    /// [`Self::validate_movable_list_elem_refs_in_import_scope`].
+    pub(crate) fn validate_op_refs_in_import_scope(&mut self) -> Result<(), LoroError> {
+        self.validate_style_end_anchors_in_import_scope()?;
+        self.validate_movable_list_elem_refs_in_import_scope()
+    }
+
+    /// Reject the text `StyleEnd` ops inserted since the open import rollback scope
+    /// began whose previous op (`id - 1`) is not a `StyleStart` in the same text.
+    ///
+    /// Honest peers always emit a mark as a `StyleStart` immediately followed by its
+    /// `StyleEnd`, and the richtext diff calculator relies on it
+    /// (`RichtextDiffCalculator::style_for_end_anchor`): a malformed update that broke
+    /// it used to panic there while the doc held its locks (loro-dev/loro#1254).
+    /// `insert_new_change` only records the ends that are not paired inside their own
+    /// change, so this rarely reads the history.
+    pub(crate) fn validate_style_end_anchors_in_import_scope(&mut self) -> Result<(), LoroError> {
+        let Some(rollback) = self.import_rollback.as_mut() else {
+            return Ok(());
+        };
+        let refs = std::mem::take(&mut rollback.style_end_refs);
+        for r in refs {
+            if !self.style_end_has_start(&r)? {
+                return Err(LoroError::DecodeError(
+                    format!(
+                        "Text style end anchor {} is not preceded by a style start anchor \
+                         in the same text",
+                        r.op_id
+                    )
+                    .into_boxed_str(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn style_end_has_start(&self, r: &StyleEndRef) -> Result<bool, LoroError> {
+        if r.op_id.counter == 0 {
+            return Ok(false);
+        }
+        let start_id = r.op_id.inc(-1);
+        let Some(start_op) = self.get_op_that_includes(start_id) else {
+            self.check_history_parsable()?;
+            // History before a shallow root is trimmed; the diff calculator then
+            // finds the style in the shallow root state.
+            return Ok(!self.dag.shallow_since_vv().is_empty()
+                && self.with_history_cache(|h| {
+                    h.find_text_style_end_in_shallow_root(r.container, start_id)
+                        .is_some()
+                }));
+        };
+        Ok(start_op.container == r.container
+            && matches!(
+                start_op.content,
+                InnerContent::List(list_op::InnerListOp::StyleStart { .. })
+            ))
+    }
+
     /// Reject the movable-list `Move`/`Set` ops inserted since the open import rollback
     /// scope began whose `elem_id` is not an element inserted into the same list within
     /// the op's causal history.
@@ -1351,7 +1689,10 @@ impl OpLog {
             let elem = *elems
                 .entry(r.elem_id)
                 .or_insert_with(|| self.resolve_movable_list_elem(r.elem_id));
-            if !self.is_visible_movable_list_elem(&r, elem) {
+            if elem.is_none() {
+                self.check_history_parsable()?;
+            }
+            if !self.is_visible_movable_list_elem(&r, elem)? {
                 return Err(LoroError::DecodeError(
                     format!(
                         "Movable list op {} targets element {}, which is not in the list's \
@@ -1393,31 +1734,33 @@ impl OpLog {
         &self,
         r: &MovableListElemRef,
         elem: Option<ResolvedElem>,
-    ) -> bool {
+    ) -> Result<bool, LoroError> {
         if r.elem_id.lamport >= r.op_lamport {
-            return false;
+            return Ok(false);
         }
 
         let Some(elem) = elem else {
             // History before a shallow root is trimmed. An op after the root can
             // only see pre-root elements that are still alive at the root.
-            return !self.dag.shallow_since_vv().is_empty()
+            return Ok(!self.dag.shallow_since_vv().is_empty()
                 && self.with_history_cache(|h| {
                     h.shallow_root_has_movable_list_elem(r.container, r.elem_id)
-                });
+                }));
         };
         if !elem.is_insert || elem.container != r.container {
-            return false;
+            return Ok(false);
         }
 
         // Earlier ops of the op's own DAG node are by the same peer, so the node's
         // start version covers every other peer's part of its causal history.
         let target = elem.target;
-        (target.peer == r.op_id.peer && target.counter < r.op_id.counter)
-            || self
-                .dag
-                .get(r.op_id)
-                .is_some_and(|node| self.dag.ensure_vv_for(&node).includes_id(target))
+        if target.peer == r.op_id.peer && target.counter < r.op_id.counter {
+            return Ok(true);
+        }
+        let Some(node) = self.dag.try_get(r.op_id)? else {
+            return Ok(false);
+        };
+        Ok(self.dag.try_ensure_vv_for(&node)?.includes_id(target))
     }
 
     #[allow(unused)]
@@ -1544,22 +1887,9 @@ pub(crate) fn local_op_to_remote(
     match &op.content {
         crate::op::InnerContent::List(list) => match list {
             list_op::InnerListOp::Insert { slice, pos } => match container.container_type() {
-                loro_common::ContainerType::Text => {
-                    let str = arena
-                        .slice_str_by_unicode_range(slice.0.start as usize..slice.0.end as usize);
-                    contents.push(RawOpContent::List(list_op::ListOp::Insert {
-                        slice: ListSlice::RawStr {
-                            unicode_len: str.chars().count(),
-                            str: Cow::Owned(str),
-                        },
-                        pos: *pos,
-                    }));
-                }
                 loro_common::ContainerType::List | loro_common::ContainerType::MovableList => {
                     contents.push(RawOpContent::List(list_op::ListOp::Insert {
-                        slice: ListSlice::RawData(Cow::Owned(
-                            arena.get_values(slice.0.start as usize..slice.0.end as usize),
-                        )),
+                        slice: ListSlice::RawData(Cow::Owned(slice.as_slice().to_vec())),
                         pos: *pos,
                     }))
                 }
@@ -1568,7 +1898,6 @@ pub(crate) fn local_op_to_remote(
             list_op::InnerListOp::InsertText {
                 slice,
                 unicode_len: len,
-                unicode_start: _,
                 pos,
             } => match container.container_type() {
                 loro_common::ContainerType::Text => {

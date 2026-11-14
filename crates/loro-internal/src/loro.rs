@@ -5,7 +5,7 @@ pub use crate::state::analyzer::{ContainerAnalysisInfo, DocAnalysis};
 use crate::sync::{AtomicBool, AtomicUsize};
 pub(crate) use crate::LoroDocInner;
 use crate::{
-    arena::SharedArena,
+    arena::{SharedArena, SharedArenaRollback},
     change::{Change, Timestamp},
     configure::{Configure, DefaultRandom, SecureRandomGenerator, StyleConfig},
     container::{
@@ -16,11 +16,12 @@ use crate::{
     dag::{Dag, DagUtils},
     diff_calc::{DiffCalculator, DiffMode},
     encoding::{
-        self, decode_snapshot, export_fast_snapshot, export_fast_updates,
+        self, decode_snapshot, decode_snapshot_bytes, export_fast_snapshot, export_fast_updates,
         export_fast_updates_in_range, export_shallow_snapshot, export_snapshot_at,
         export_state_only_snapshot,
         json_schema::{encode_change_to_json, json::JsonSchema},
-        parse_header_and_body, EncodeMode, ImportBlobMetadata, ImportStatus, ParsedHeaderAndBody,
+        parse_header_and_body, EncodeMode, ImportBatchDetail, ImportBlobMetadata,
+        ImportBlobOutcome, ImportStatus, ParsedHeaderAndBody,
     },
     event::{str_to_path, EventTriggerKind, Index, InternalDocDiff},
     handler::{Handler, MovableListHandler, TextHandler, TreeHandler, ValueOrHandler},
@@ -32,7 +33,7 @@ use crate::{
     subscription::{LocalUpdateCallback, Observer, Subscriber},
     undo::DiffBatch,
     utils::subscription::{SubscriberSetWithQueue, Subscription},
-    version::{shrink_frontiers, Frontiers, ImVersionVector, VersionRange, VersionVectorDiff},
+    version::{Frontiers, ImVersionVector, VersionRange, VersionVectorDiff},
     ChangeMeta, DocDiff, HandlerTrait, InternalString, ListHandler, LoroDoc, LoroError, MapHandler,
     VersionVector,
 };
@@ -42,7 +43,37 @@ use crate::{
     lock::{LoroLockGroup, LoroMutex},
     txn::Transaction,
 };
+use bytes::Bytes;
 use either::Either;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_APPLY_DIFF_AFTER_HANDLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static RUN_APPLY_DIFF_HOOK_AFTER_NATIVE_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_APPLY_DIFF_WITH_ARG_ERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static AFTER_APPLY_DIFF_HANDLER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_apply_diff_handler() -> LoroResult<()> {
+    AFTER_APPLY_DIFF_HANDLER.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    if FAIL_APPLY_DIFF_AFTER_HANDLER.with(|flag| flag.replace(false)) {
+        if FAIL_APPLY_DIFF_WITH_ARG_ERR.with(|flag| flag.replace(false)) {
+            return Err(LoroError::ArgErr("injected application error".into()));
+        }
+        Err(LoroError::OutOfBound {
+            pos: usize::MAX,
+            len: 0,
+            info: "injected apply failure".into(),
+        })
+    } else {
+        Ok(())
+    }
+}
 use loro_common::{
     ContainerID, ContainerType, HasCounterSpan, HasIdSpan, HasLamportSpan, IdSpan, LoroEncodeError,
     LoroResult, LoroValue, ID,
@@ -60,6 +91,8 @@ use std::{
     },
 };
 use tracing::{debug_span, info_span, instrument, warn};
+
+use crate::utils::subscription::DeferredPanic;
 
 impl Default for LoroDoc {
     fn default() -> Self {
@@ -126,10 +159,16 @@ impl LoroDoc {
         F: FnOnce() -> R,
     {
         let (options, guard) = self.implicit_commit_then_stop();
-        let result = f();
+        // `f` may call user code, e.g. subscribers of an import's events. If it
+        // panics, release the txn lock first, so the panic does not poison it.
+        // A panic inside Loro may have poisoned another lock, which makes the
+        // renewal panic too; `DeferredPanic` keeps the first one.
+        let mut panic = DeferredPanic::default();
+        let result = panic.run(f);
         drop(guard);
-        self.renew_txn_if_auto_commit(options);
-        result
+        panic.run(|| self.renew_txn_if_auto_commit(options));
+        panic.resume();
+        result.unwrap()
     }
 
     pub fn new() -> Self {
@@ -246,7 +285,10 @@ impl LoroDoc {
     /// - After enabling this mode, the document will use a different PeerID. Each
     ///   time you call checkout, a new PeerID will be used.
     /// - If you set a custom PeerID while this mode is enabled, ensure that
-    ///   concurrent operations with the same PeerID are not possible.
+    ///   concurrent operations with the same PeerID are not possible. While the
+    ///   PeerID has ops after the current version, writes return
+    ///   [`LoroError::ConcurrentOpsWithSamePeerID`]; use another PeerID or check
+    ///   out another version to write again.
     /// - On detached mode, importing will not change the state of the document.
     ///   It also doesn't change the version of the [DocState]. The changes will be
     ///   recorded into [OpLog] only. You need to call `checkout` to make it take effect.
@@ -381,11 +423,33 @@ impl LoroDoc {
     ///   (except `origin`, which never carries across an empty commit).
     /// - When `preserve_on_empty` is false (explicit commits), commit options from an
     ///   empty transaction are swallowed and NOT carried over.
+    ///
+    /// A pre-commit callback that panics does not stop the commit; its panic is
+    /// raised after the txn lock is released, so the lock is not poisoned.
     #[instrument(skip_all)]
     fn commit_internal(
         &self,
         config: CommitOptions,
         preserve_on_empty: bool,
+    ) -> (
+        Option<CommitOptions>,
+        Option<LoroMutexGuard<'_, Option<Transaction>>>,
+    ) {
+        let mut panic = DeferredPanic::default();
+        let ans = self.commit_internal_inner(config, preserve_on_empty, &mut panic);
+        if !panic.has_panic() {
+            return ans;
+        }
+        drop(ans);
+        panic.resume();
+        unreachable!("resume raises the deferred panic")
+    }
+
+    fn commit_internal_inner(
+        &self,
+        config: CommitOptions,
+        preserve_on_empty: bool,
+        panic: &mut DeferredPanic,
     ) -> (
         Option<CommitOptions>,
         Option<LoroMutexGuard<'_, Option<Transaction>>>,
@@ -421,7 +485,7 @@ impl LoroDoc {
             }
 
             let id_span = txn.id_span();
-            let mut options = txn.commit().unwrap();
+            let mut options = txn.commit_deferring_panic(panic).unwrap();
             // Empty commit returns Some(options). We may preserve parts of it for implicit commits.
             if let Some(opts) = options.as_mut() {
                 // `origin` is an event-only label and never carries across an empty commit
@@ -434,11 +498,7 @@ impl LoroDoc {
                 }
             }
             if config.immediate_renew && self.can_edit() {
-                let mut t = self.txn().unwrap();
-                if let Some(options) = options.as_ref() {
-                    t.set_options(options.clone());
-                }
-                *txn_guard = Some(t);
+                *txn_guard = self.auto_commit_txn(options.clone());
             }
 
             if let Some(on_commit) = on_commit {
@@ -538,6 +598,14 @@ impl LoroDoc {
         self.config.set_record_timestamp(record);
     }
 
+    pub fn decoded_value_cache_limit(&self) -> usize {
+        self.config.decoded_value_cache_limit()
+    }
+
+    pub fn set_decoded_value_cache_limit(&self, limit: usize) {
+        self.state.lock().store.set_decoded_value_cache_limit(limit);
+    }
+
     /// Set the interval of mergeable changes, in seconds.
     ///
     /// If two continuous local changes are within the interval, they will be merged into one change.
@@ -580,7 +648,28 @@ impl LoroDoc {
         }
     }
 
-    /// Is the document empty? (no ops)
+    /// Like [`Self::from_snapshot`], but keeps references into `bytes` instead
+    /// of copying the snapshot. The doc (and its kv stores and block caches)
+    /// may hold slices of `bytes` for its whole lifetime, so the caller must
+    /// not mutate the underlying memory; see `context/internal-encoding.md`.
+    pub fn from_snapshot_bytes(bytes: Bytes) -> LoroResult<Self> {
+        let doc = Self::new();
+        let ParsedHeaderAndBody { mode, body, .. } = parse_header_and_body(&bytes, true)?;
+        if mode.is_snapshot() {
+            let body = bytes.slice_ref(body);
+            doc.with_barrier(|| -> Result<(), LoroError> {
+                decode_snapshot_bytes(&doc, mode, body, Default::default())?;
+                Ok(())
+            })?;
+            Ok(doc)
+        } else {
+            Err(LoroError::DecodeError(
+                "Invalid encode mode".to_string().into(),
+            ))
+        }
+    }
+
+    /// Can a snapshot initialize state/history, preserving any parked changes?
     #[inline(always)]
     pub fn can_reset_with_snapshot(&self) -> bool {
         let oplog = self.oplog.lock();
@@ -592,7 +681,7 @@ impl LoroDoc {
             return false;
         }
 
-        oplog.is_empty() && self.state.lock().can_import_snapshot()
+        oplog.dag().is_empty() && self.state.lock().can_import_snapshot()
     }
 
     /// Whether [OpLog] and [DocState] are detached.
@@ -622,9 +711,20 @@ impl LoroDoc {
         self.with_barrier(|| self.set_detached(true));
     }
 
+    /// [`Self::try_attach`] for a caller that cannot handle an error.
+    ///
+    /// # Panics
+    ///
+    /// Where that method returns an error, once no lock is held, so the doc stays usable.
     #[inline(always)]
     pub fn attach(&self) {
         self.checkout_to_latest()
+    }
+
+    /// Attach the state to the latest version, as [`Self::try_checkout_to_latest`].
+    #[inline(always)]
+    pub fn try_attach(&self) -> LoroResult<()> {
+        self.try_checkout_to_latest()
     }
 
     /// Get the timestamp of the current state.
@@ -663,7 +763,24 @@ impl LoroDoc {
         bytes: &[u8],
         origin: InternalString,
     ) -> Result<ImportStatus, LoroError> {
-        self.with_barrier(|| self._import_with(bytes, origin))
+        self.import_with_history_mode(bytes, origin, false)
+    }
+
+    /// Import binary bytes. `json_lossy` accepts only the equivalences a JSON hop
+    /// can introduce; the default binary path passes `false`.
+    pub fn import_with_history_mode(
+        &self,
+        bytes: &[u8],
+        origin: InternalString,
+        json_lossy: bool,
+    ) -> Result<ImportStatus, LoroError> {
+        self.check_import_not_nested()?;
+        let values = if json_lossy {
+            ImportedValues::JsonLossy
+        } else {
+            ImportedValues::Exact
+        };
+        self.with_barrier(|| self._import_with(bytes, origin, values))
     }
 
     #[tracing::instrument(skip_all)]
@@ -671,16 +788,24 @@ impl LoroDoc {
         &self,
         bytes: &[u8],
         origin: InternalString,
+        values: ImportedValues,
+    ) -> Result<ImportStatus, LoroError> {
+        let result = self.import_without_emitting(bytes, origin, values);
+        self.emit_events();
+        result
+    }
+
+    fn import_without_emitting(
+        &self,
+        bytes: &[u8],
+        origin: InternalString,
+        values: ImportedValues,
     ) -> Result<ImportStatus, LoroError> {
         ensure_cov::notify_cov("loro_internal::import");
         let parsed = parse_header_and_body(bytes, true)?;
         loro_common::info!("Importing with mode={:?}", &parsed.mode);
-        let result = match parsed.mode {
+        match parsed.mode {
             EncodeMode::OutdatedRle => {
-                if self.state.lock().is_in_txn() {
-                    return Err(LoroError::ImportWhenInTxn);
-                }
-
                 let s = tracing::span!(
                     tracing::Level::INFO,
                     "Import updates ",
@@ -688,7 +813,7 @@ impl LoroDoc {
                 );
                 let _e = s.enter();
                 self.update_oplog_and_apply_delta_to_state_if_needed(
-                    |oplog| oplog.decode(parsed),
+                    |oplog| oplog.decode(parsed, values),
                     origin,
                 )
             }
@@ -698,7 +823,7 @@ impl LoroDoc {
                     decode_snapshot(self, parsed.mode, parsed.body, origin)
                 } else {
                     self.update_oplog_and_apply_delta_to_state_if_needed(
-                        |oplog| oplog.decode(parsed),
+                        |oplog| oplog.decode(parsed, values),
                         origin,
                     )
                 }
@@ -707,11 +832,11 @@ impl LoroDoc {
                 if self.can_reset_with_snapshot() {
                     ensure_cov::notify_cov("loro_internal::import::snapshot");
                     loro_common::info!("Init by fast snapshot {}", self.peer_id());
-                    decode_snapshot(self, parsed.mode, parsed.body, origin)
+                    self.init_snapshot_preserving_pending(parsed.mode, parsed.body, origin, values)
                 } else {
                     self.import_changes_and_apply_delta_to_state_if_needed(
-                        |oplog| encoding::decode_oplog_changes(oplog, parsed),
-                        ImportedValues::Exact,
+                        |oplog| encoding::decode_oplog_changes(oplog, parsed, values),
+                        values,
                         origin,
                     )
 
@@ -722,18 +847,92 @@ impl LoroDoc {
                 }
             }
             EncodeMode::FastUpdates => self.import_changes_and_apply_delta_to_state_if_needed(
-                |oplog| encoding::decode_oplog_changes(oplog, parsed),
-                ImportedValues::Exact,
+                |oplog| encoding::decode_oplog_changes(oplog, parsed, values),
+                values,
                 origin,
             ),
             EncodeMode::Auto => {
                 unreachable!()
             }
+        }
+    }
+
+    /// Bootstrap state and history together, then replay parked changes against
+    /// that exact snapshot version. On error restore the original parking claims
+    /// as well as empty handles; no queued snapshot event may escape.
+    fn init_snapshot_preserving_pending(
+        &self,
+        mode: EncodeMode,
+        body: &[u8],
+        origin: InternalString,
+        values: ImportedValues,
+    ) -> LoroResult<ImportStatus> {
+        let (checkpoint, empty_containers, pending) = {
+            let mut oplog = self.oplog.lock();
+            let mut state = self.state.lock();
+            (
+                oplog.arena.checkpoint_for_rollback(),
+                state.store.iter_all_container_ids().collect::<Vec<_>>(),
+                std::mem::take(&mut oplog.pending_changes),
+            )
         };
-
-        self.emit_events();
-
+        let was_detached = self.is_detached();
+        let result = (|| {
+            let mut status = decode_snapshot(self, mode, body, origin.clone())?;
+            // A replay-only shallow snapshot's decoder temporarily attaches to
+            // its retained head. The batch still owns the final checkout.
+            self.set_detached(was_detached);
+            if !pending.is_empty() {
+                let changes = pending.replay_changes();
+                self.import_changes_and_apply_delta_to_state_if_needed(
+                    |_| Ok(changes),
+                    values,
+                    origin,
+                )?;
+                let oplog = self.oplog.lock();
+                status.success = VersionRange::from_vv(oplog.vv());
+                status.pending = non_empty(oplog.pending_changes.version_range());
+            }
+            Ok(status)
+        })();
+        self.set_detached(was_detached);
+        if result.is_err() {
+            let mut oplog = self.oplog.lock();
+            let mut state = self.state.lock();
+            state.reset_to_empty_for_failed_snapshot_import();
+            oplog.reset_to_empty_for_failed_snapshot_import(checkpoint, &mut state);
+            oplog.pending_changes = pending;
+            for id in empty_containers {
+                state.ensure_container(&id);
+            }
+            drop(state);
+            drop(oplog);
+            *self.diff_calculator.lock() = DiffCalculator::new(true);
+        }
         result
+    }
+
+    /// An import called back on a thread that holds the transaction lock, from an
+    /// event or pre-commit callback, would wait for itself. A transaction or another
+    /// import is running there, so this is the same refusal as [`Self::check_not_in_txn`].
+    fn check_import_not_nested(&self) -> LoroResult<()> {
+        if self.txn.is_held_by_current_thread() {
+            return Err(LoroError::ImportWhenInTxn);
+        }
+        Ok(())
+    }
+
+    /// An open transaction has ops in the version vector that the change store does
+    /// not have, and it took its next id before the import. Comparing with history
+    /// cannot see them, and changes that park now would hold ids it is about to commit.
+    /// Barriers stop the auto-commit transaction, so this is a manual [`Transaction`].
+    /// Call it with the op log locked: a transaction starts under that lock, so none
+    /// can start before the import ends. See `context/import-peer-id-reuse.md`.
+    fn check_not_in_txn(state: &LoroMutex<DocState>) -> LoroResult<()> {
+        if state.lock().is_in_txn() {
+            return Err(LoroError::ImportWhenInTxn);
+        }
+        Ok(())
     }
 
     #[tracing::instrument(skip_all)]
@@ -743,6 +942,7 @@ impl LoroDoc {
         origin: InternalString,
     ) -> Result<ImportStatus, LoroError> {
         let mut oplog = self.oplog.lock();
+        Self::check_not_in_txn(&self.state)?;
         // `import_batch` opens a rollback scope that spans the whole batch. Rollback
         // scopes cannot nest (the inner `begin` would clobber the outer journal), so
         // when one is already open we let the owner decide what to keep: the batch
@@ -758,7 +958,7 @@ impl LoroDoc {
             let result = f(&mut oplog);
             if &old_vv != oplog.vv() {
                 let mut diff = DiffCalculator::new(false);
-                let (diff, diff_mode) = diff.calc_diff_internal(
+                let computed = diff.try_calc_diff_internal(
                     &oplog,
                     &old_vv,
                     &old_frontiers,
@@ -766,6 +966,13 @@ impl LoroDoc {
                     oplog.dag.get_frontiers(),
                     None,
                 );
+                let (diff, diff_mode) = match computed {
+                    Ok(diff) => diff,
+                    Err(err) => {
+                        oplog.rollback_owned_import(owns_rollback, &mut self.state.lock());
+                        return Err(err);
+                    }
+                };
                 let mut state = self.state.lock();
                 if let Err(e) = state.apply_diff(
                     InternalDocDiff {
@@ -821,6 +1028,7 @@ impl LoroDoc {
         origin: InternalString,
     ) -> Result<ImportStatus, LoroError> {
         let mut oplog = self.oplog.lock();
+        Self::check_not_in_txn(&self.state)?;
         oplog.check_history_parsable()?;
         let arena_checkpoint = oplog.arena.checkpoint_for_rollback();
         let changes = match decode_changes(&mut oplog)
@@ -833,15 +1041,22 @@ impl LoroDoc {
             }
         };
 
-        let preflight = oplog.preflight_import_changes(&changes);
-        if preflight.has_deps_before_shallow_root
-            && (self.is_detached() || !preflight.applies_to_dag)
-        {
+        // Read once: attach/detach can change the flag without the oplog lock.
+        // The apply branch must use the same mode as preflight's rollback decision.
+        let detached = self.is_detached();
+        let preflight = match oplog.preflight_import_changes(&changes, detached) {
+            Ok(preflight) => preflight,
+            Err(err) => {
+                oplog.rollback_arena(arena_checkpoint, &mut self.state.lock());
+                return Err(err);
+            }
+        };
+        if preflight.has_deps_before_shallow_root && (detached || !preflight.applies_to_dag) {
             oplog.rollback_arena(arena_checkpoint, &mut self.state.lock());
             return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
         }
 
-        if self.is_detached() {
+        if detached {
             // An enclosing `import_batch` scope validates the whole batch before it
             // reattaches (`BatchImportGuard::finish`).
             let owns_rollback =
@@ -849,9 +1064,17 @@ impl LoroDoc {
             if owns_rollback {
                 oplog.begin_import_rollback_with_arena(arena_checkpoint);
             }
-            let result = encoding::apply_decoded_changes_to_oplog(&mut oplog, changes);
+            let result = match encoding::apply_decoded_changes_to_oplog(&mut oplog, changes) {
+                Ok(result) => result,
+                Err(err) => {
+                    if owns_rollback {
+                        oplog.rollback_import(&mut self.state.lock());
+                    }
+                    return Err(err);
+                }
+            };
             if owns_rollback {
-                if let Err(e) = oplog.validate_movable_list_elem_refs_in_import_scope() {
+                if let Err(e) = oplog.validate_op_refs_in_import_scope() {
                     oplog.rollback_import(&mut self.state.lock());
                     return Err(e);
                 }
@@ -865,10 +1088,27 @@ impl LoroDoc {
         }
 
         if !preflight.applies_to_dag {
-            let pending_root_containers = pending_root_containers_to_materialize(&oplog, &changes);
-            let result = encoding::apply_decoded_changes_to_oplog(&mut oplog, changes);
+            let pending_root_containers =
+                match pending_root_containers_to_materialize(&oplog, &changes) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        oplog.rollback_arena(arena_checkpoint, &mut self.state.lock());
+                        return Err(err);
+                    }
+                };
+            let result = match encoding::apply_decoded_changes_to_oplog(&mut oplog, changes) {
+                Ok(result) => result,
+                Err(err) => {
+                    if !oplog.has_import_rollback() {
+                        oplog.rollback_arena(arena_checkpoint, &mut self.state.lock());
+                    }
+                    return Err(err);
+                }
+            };
             if result.has_deps_before_shallow_root {
-                oplog.rollback_arena(arena_checkpoint, &mut self.state.lock());
+                // Preflight rejected this import's own obsolete changes. Only
+                // pre-existing pending changes were dropped here; newly parked
+                // changes still reference this import's arena allocations.
                 return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
             }
 
@@ -882,7 +1122,7 @@ impl LoroDoc {
             return Ok(result.status);
         }
 
-        let old_vv = oplog.vv().clone();
+        let old_vv = Arc::new(oplog.vv().clone());
         let old_frontiers = oplog.frontiers().clone();
         // Checked before the changes are applied, while the store still holds only old history.
         let isolated_batch = isolated_scalar_root_batch(&oplog, &changes).filter(|(_, names)| {
@@ -892,17 +1132,24 @@ impl LoroDoc {
                 !state.store.contains_id(&id)
             })
         });
-        let rollback_enabled = preflight.needs_state_apply_rollback;
+        let rollback_enabled =
+            preflight.needs_state_apply_rollback || oplog.change_store().may_have_unparsed_bodies();
         if rollback_enabled {
-            oplog.begin_import_rollback_with_arena(arena_checkpoint);
+            oplog.begin_import_rollback_with_version(arena_checkpoint, old_vv.clone());
         }
 
-        let result = encoding::apply_decoded_changes_to_oplog(&mut oplog, changes);
-        if &old_vv != oplog.vv() {
+        let result = match encoding::apply_decoded_changes_to_oplog(&mut oplog, changes) {
+            Ok(result) => result,
+            Err(err) => {
+                oplog.rollback_owned_import(rollback_enabled, &mut self.state.lock());
+                return Err(err);
+            }
+        };
+        if old_vv.as_ref() != oplog.vv() {
             // The preflight enables rollback whenever the imported or unlocked
-            // pending changes hold movable-list ops, so other imports skip the scan.
+            // pending changes hold movable-list or text ops, so other imports skip the scan.
             if rollback_enabled {
-                if let Err(e) = oplog.validate_movable_list_elem_refs_in_import_scope() {
+                if let Err(e) = oplog.validate_op_refs_in_import_scope() {
                     oplog.rollback_import(&mut self.state.lock());
                     return Err(e);
                 }
@@ -920,37 +1167,54 @@ impl LoroDoc {
                         *end == old_end.max(component_end)
                     })
             });
-            let (diff, diff_mode) = if let Some((component_vv, _)) = isolated_batch {
-                #[cfg(test)]
-                ISOLATED_FAST_PATH_HITS.with(|hits| hits.set(hits.get() + 1));
-                let component_frontiers = oplog.dag.vv_to_frontiers(&component_vv);
-                let (diff, _) = calc.calc_diff_internal(
-                    &oplog,
-                    &VersionVector::default(),
-                    &Frontiers::default(),
-                    &component_vv,
-                    &component_frontiers,
-                    None,
-                );
-                (diff, DiffMode::Import)
-            } else {
-                calc.calc_diff_internal(
-                    &oplog,
-                    &old_vv,
-                    &old_frontiers,
-                    oplog.vv(),
-                    oplog.dag.get_frontiers(),
-                    None,
-                )
+            let computed = (|| -> LoroResult<_> {
+                let (diff, diff_mode) = if let Some((component_vv, _)) = isolated_batch {
+                    #[cfg(test)]
+                    ISOLATED_FAST_PATH_HITS.with(|hits| hits.set(hits.get() + 1));
+                    let component_frontiers = oplog.dag.try_vv_to_frontiers(&component_vv)?;
+                    let (diff, _) = calc.try_calc_diff_internal(
+                        &oplog,
+                        &VersionVector::default(),
+                        &Frontiers::default(),
+                        &component_vv,
+                        &component_frontiers,
+                        None,
+                    )?;
+                    (diff, DiffMode::Import)
+                } else {
+                    calc.try_calc_diff_internal(
+                        &oplog,
+                        &old_vv,
+                        &old_frontiers,
+                        oplog.vv(),
+                        oplog.dag.get_frontiers(),
+                        None,
+                    )?
+                };
+                oplog.check_history_parsable()?;
+                Ok((diff, diff_mode))
+            })();
+            let (diff, diff_mode) = match computed {
+                Ok(diff) => diff,
+                Err(err) => {
+                    oplog.rollback_owned_import(rollback_enabled, &mut self.state.lock());
+                    return Err(err);
+                }
             };
             let mut state = self.state.lock();
-            let diff = recalc_in_checkout_mode_if_needed(
+            let diff = match recalc_in_checkout_mode_if_needed(
                 &mut state,
                 &oplog,
                 &old_vv,
                 &old_frontiers,
                 diff,
-            );
+            ) {
+                Ok(diff) => diff,
+                Err(err) => {
+                    oplog.rollback_owned_import(rollback_enabled, &mut state);
+                    return Err(err);
+                }
+            };
             if let Err(e) = state.apply_diff(
                 InternalDocDiff {
                     origin,
@@ -989,9 +1253,11 @@ impl LoroDoc {
             let mut state = self.state.lock();
             state.take_events()
         };
+        let mut panic = DeferredPanic::default();
         for event in events {
-            self.observer.emit(event);
+            panic.run(|| self.observer.emit(event));
         }
+        panic.resume();
     }
 
     pub(crate) fn drop_pending_events(&self) -> Vec<DocDiff> {
@@ -1005,10 +1271,11 @@ impl LoroDoc {
     #[tracing::instrument(skip_all)]
     pub fn import_json_updates<T: TryInto<JsonSchema>>(&self, json: T) -> LoroResult<ImportStatus> {
         let json = json.try_into().map_err(|_| LoroError::InvalidJsonSchema)?;
+        self.check_import_not_nested()?;
         self.with_barrier(|| {
             let result = self.import_changes_and_apply_delta_to_state_if_needed(
                 |oplog| crate::encoding::json_schema::decode_json_changes(json, &oplog.arena),
-                ImportedValues::Lossy,
+                ImportedValues::JsonLossy,
                 Default::default(),
             );
             self.emit_events();
@@ -1021,7 +1288,16 @@ impl LoroDoc {
         start_vv: &VersionVector,
         end_vv: &VersionVector,
         with_peer_compression: bool,
-    ) -> JsonSchema {
+    ) -> LoroResult<JsonSchema> {
+        self.try_export_json_updates(start_vv, end_vv, with_peer_compression)
+    }
+
+    pub fn try_export_json_updates(
+        &self,
+        start_vv: &VersionVector,
+        end_vv: &VersionVector,
+        with_peer_compression: bool,
+    ) -> LoroResult<JsonSchema> {
         self.with_barrier(|| {
             let oplog = self.oplog.lock();
             let mut start_vv = start_vv;
@@ -1045,7 +1321,7 @@ impl LoroDoc {
                 }
             }
 
-            crate::encoding::json_schema::export_json(
+            crate::encoding::json_schema::try_export_json(
                 &oplog,
                 start_vv,
                 end_vv,
@@ -1070,12 +1346,36 @@ impl LoroDoc {
         self.oplog.lock().vv().clone()
     }
 
-    /// Get the version vector of the current [DocState]
+    /// Get the version vector of the current [DocState].
+    ///
+    /// When the state frontiers are the op-log frontiers, this clones the cached
+    /// op-log version vector and does not parse change blocks. Otherwise it
+    /// walks the frontiers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the state's version cannot be resolved from the document history.
+    /// Use [`Self::try_state_vv`] to handle unreadable history as an error.
     #[inline]
     pub fn state_vv(&self) -> VersionVector {
+        self.try_state_vv()
+            .expect("Cannot resolve the state version vector")
+    }
+
+    /// Get the version vector of the current state, returning a decode error
+    /// when required history cannot be read.
+    ///
+    /// `Ok(None)` from the frontier walk (the frontiers are not in the dag) is
+    /// [`LoroError::FrontiersNotFound`] for an id that can be named, not an empty
+    /// version vector.
+    pub fn try_state_vv(&self) -> LoroResult<VersionVector> {
         let oplog = self.oplog.lock();
-        let f = &self.state.lock().frontiers;
-        oplog.dag.frontiers_to_vv(f).unwrap()
+        let frontiers = self.state.lock().frontiers.clone();
+        if &frontiers == oplog.frontiers() {
+            // `OpLog::vv` is the cached DAG version vector. It does not parse blocks.
+            return Ok(oplog.vv().clone());
+        }
+        frontiers_to_vv_or_not_found(&oplog, &frontiers)
     }
 
     pub fn get_by_path(&self, path: &[Index]) -> Option<ValueOrHandler> {
@@ -1289,9 +1589,8 @@ impl LoroDoc {
     /// further when it's needed. The time complexity is O(n + m), n is the ops in the id_span, m is the
     /// distance from id_span to the current latest version.
     ///
-    /// Returns `Err(LoroError::ArgErr)` without changing the doc when the step
-    /// would recreate a container of an unknown type; no other error of this
-    /// method is an `ArgErr`.
+    /// Returns application errors after rolling back the inverse. Recreating
+    /// an unknown container is rejected before application with an `ArgErr`.
     #[instrument(level = "info", skip_all)]
     pub fn undo_internal(
         &self,
@@ -1306,6 +1605,7 @@ impl LoroDoc {
             post_transform_base,
             before_diff,
             &mut None,
+            &mut Default::default(),
         )
     }
 
@@ -1320,12 +1620,21 @@ impl LoroDoc {
         post_transform_base: Option<&DiffBatch>,
         before_diff: &mut dyn FnMut(&DiffBatch),
         rejected_step: &mut Option<DiffBatch>,
+        element_remap: &mut crate::undo::movable_list::ElementRemap,
     ) -> LoroResult<CommitWhenDrop<'_>> {
+        let _exclusive = self.txn.lock_exclusive();
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
 
-        let (options, txn) = self.implicit_commit_then_stop();
+        let (options, mut txn) = self.implicit_commit_then_stop();
+        // Undo checks out earlier versions, which `checkout` refuses while a manual
+        // transaction is open. Say so before anything changes.
+        if self.state.lock().is_in_txn() {
+            drop(txn);
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::DuplicatedTransactionError);
+        }
         if !self.oplog().lock().vv().includes_id(id_span.id_last()) {
             self.renew_txn_if_auto_commit(options);
             return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
@@ -1339,25 +1648,87 @@ impl LoroDoc {
         };
 
         let spans = self.oplog.lock().split_span_based_on_deps(id_span);
+        let (span_scopes, all_scopes) = match crate::undo::movable_list::scopes(self, &spans) {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                if was_recording {
+                    self.state.lock().start_recording();
+                }
+                drop(txn);
+                self.renew_txn_if_auto_commit(options);
+                return Err(error);
+            }
+        };
+        let inverse_lists = std::cell::RefCell::new(Vec::new());
+        let revived_lists = std::cell::RefCell::new(Default::default());
         let calc_diff = |from: &Frontiers, to: &Frontiers| {
             self._checkout_without_emitting(from, false, false).unwrap();
+            let inverse_index = spans
+                .iter()
+                .position(|(span, deps)| Frontiers::from_id(span.id_last()) == *from && deps == to);
+            let after_lists: Vec<_> = inverse_index.map_or_else(Vec::new, |i| {
+                span_scopes[i]
+                    .iter()
+                    .map(|(cid, scope)| {
+                        (
+                            cid.clone(),
+                            crate::undo::movable_list::Snapshot::capture_span(
+                                self,
+                                cid,
+                                scope,
+                                &all_scopes[cid],
+                                false,
+                            ),
+                        )
+                    })
+                    .collect()
+            });
             {
                 let mut state = self.state.lock();
                 state.start_recording();
                 state.set_record_changes_only(true);
             }
             self._checkout_without_emitting(to, false, false).unwrap();
+            for (cid, after) in after_lists {
+                let i = inverse_index.unwrap();
+                let before = crate::undo::movable_list::Snapshot::capture_span(
+                    self,
+                    &cid,
+                    &span_scopes[i][&cid],
+                    &all_scopes[&cid],
+                    true,
+                );
+                inverse_lists
+                    .borrow_mut()
+                    .push(crate::undo::movable_list::Inverse {
+                        span_index: inverse_index.unwrap(),
+                        cid,
+                        before,
+                        after,
+                        before_frontiers: to.clone(),
+                    });
+            }
             let mut state = self.state.lock();
-            state.set_record_changes_only(false);
             let e = state.take_events();
+            state.set_record_changes_only(false);
             state.stop_and_clear_recording();
             // Applied to this doc, which kept the state of re-activated mergeable children.
-            DiffBatch::from_changes(e)
+            let diff = DiffBatch::from_changes(e);
+            drop(state);
+            if let Some(i) = inverse_index {
+                crate::undo::movable_list::capture_revivals(
+                    self,
+                    &diff,
+                    i,
+                    &mut revived_lists.borrow_mut(),
+                );
+            }
+            diff
         };
         // `before_diff` rebases the undo manager's other steps over this one,
         // so it only runs once the step is accepted
         let mut last_event_a = None;
-        let diff = crate::undo::undo(
+        let mut diff = crate::undo::undo(
             spans.clone(),
             match post_transform_base {
                 Some(d) => Either::Right(d),
@@ -1369,10 +1740,34 @@ impl LoroDoc {
 
         self._checkout_without_emitting(&latest_frontiers, false, false)?;
         self.set_detached(false);
+        let mut inverse_lists = inverse_lists.take();
+        crate::undo::movable_list::complete_anchors(
+            self,
+            &mut inverse_lists,
+            &latest_frontiers,
+            &all_scopes,
+            element_remap,
+            container_remap,
+        )?;
+        let mut movable_plans = crate::undo::movable_list::prepare(
+            self,
+            &mut diff,
+            inverse_lists,
+            revived_lists.take(),
+            container_remap,
+            element_remap,
+        );
+        self.order_mergeable_removals(&mut diff, container_remap);
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
         let rejected = self
-            .check_apply_diff_creates_no_unknown_container(&diff, None, container_remap, true)
+            .check_apply_diff_creates_no_unknown_container(
+                &diff,
+                None,
+                container_remap,
+                true,
+                &movable_plans,
+            )
             .err();
         if rejected.is_some() {
             let mut changes = DiffBatch::default();
@@ -1382,26 +1777,77 @@ impl LoroDoc {
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
             self.set_detached(false);
             *rejected_step = Some(changes);
-        } else if let Some(event_a) = &last_event_a {
-            before_diff(event_a);
         }
 
         if was_recording {
             self.state.lock().start_recording();
         }
+        // Native identity edits must use the same transaction lock that
+        // protected capture/preparation. Releasing it here lets a waiting
+        // writer delete elements or anchors before the plan uses them.
+        let remap_before = container_remap.clone();
+        let elements_before = element_remap.clone();
+        let mut undo_scope = None;
+        let native_result: LoroResult<()> = (|| {
+            if rejected.is_some() {
+                return Ok(());
+            }
+            *txn = Some(self.txn_under_lock()?);
+            let transaction = txn
+                .as_mut()
+                .ok_or_else(|| LoroError::TransactionError("undo transaction is missing".into()))?;
+            // Keep the capture/preparation guard held while marking the scope
+            // and applying native plans. Ordinary handlers later reuse this
+            // same transaction and scope after the guard is released.
+            undo_scope = Some(
+                self.begin_apply_diff_scope_with_txn(transaction)
+                    .expect("undo must own its rollback scope"),
+            );
+            let ids: Vec<_> = diff
+                .order
+                .iter()
+                .filter(|id| movable_plans.get(*id).is_some_and(|p| p.is_native()))
+                .cloned()
+                .collect();
+            for cid in ids {
+                let Some(plan) = movable_plans.remove(&cid) else {
+                    continue;
+                };
+                let (id, _) = resolve_container_remap(cid.clone(), container_remap);
+                let list = self
+                    .get_handler(id)
+                    .and_then(|h| h.into_movable_list().ok())
+                    .ok_or_else(|| {
+                        LoroError::NotFoundError("MovableList undo container disappeared".into())
+                    })?;
+                plan.apply_with_txn(&list, transaction, container_remap, element_remap)?;
+                #[cfg(test)]
+                if RUN_APPLY_DIFF_HOOK_AFTER_NATIVE_PLAN.with(|flag| flag.replace(false)) {
+                    after_apply_diff_handler()?;
+                }
+                diff.cid_to_events.remove(&cid);
+            }
+            diff.order.retain(|id| diff.cid_to_events.contains_key(id));
+            Ok(())
+        })();
         drop(txn);
         self.start_auto_commit();
-        if rejected.is_none() {
-            // Try applying the diff, but ignore the error if it happens.
-            // MovableList's undo behavior is too tricky to handle in a collaborative env
-            // so in edge cases this may be an Error
-            if let Err(e) = self._apply_diff(diff, container_remap, true, false) {
-                debug_assert!(
-                    !crate::handler::is_unknown_container_creation_err(&e),
-                    "the unknown container check missed {e:?}"
-                );
-                warn!("Undo Failed {:?}", e);
+        let applied = native_result.and_then(|()| {
+            if rejected.is_none() {
+                self.apply_diff_with_movable_undo(
+                    diff,
+                    container_remap,
+                    true,
+                    false,
+                    &mut movable_plans,
+                    element_remap,
+                )
+            } else {
+                Ok(())
             }
+        });
+        if let Some(scope) = undo_scope {
+            self.finish_undo_rollback(scope, applied.is_ok());
         }
 
         if let Some(options) = options {
@@ -1409,6 +1855,14 @@ impl LoroDoc {
         }
         if let Some(e) = rejected {
             return Err(e);
+        }
+        if let Err(e) = applied {
+            *container_remap = remap_before;
+            *element_remap = elements_before;
+            return Err(e);
+        }
+        if let Some(event_a) = &last_event_a {
+            before_diff(event_a);
         }
         Ok(CommitWhenDrop {
             doc: self,
@@ -1496,9 +1950,9 @@ impl LoroDoc {
             }
             let checkout = self._checkout_without_emitting(b, true, false);
             let mut state = self.state.lock();
+            let e = checkout.map(|()| state.take_events());
             state.set_record_changes_only(false);
-            checkout?;
-            let e = state.take_events();
+            let e = e?;
             state.stop_and_clear_recording();
             Ok::<_, LoroError>(e)
         })();
@@ -1532,8 +1986,8 @@ impl LoroDoc {
         self.apply_diff_all_or_nothing(diff, &mut Default::default(), true, align)
     }
 
-    /// [`Self::_apply_diff`], rolled back when it fails (loro-dev/loro#1154). Undo uses
-    /// `_apply_diff` directly and keeps what applied. See `context/apply-diff-atomicity.md`.
+    /// [`Self::_apply_diff`], rolled back when it fails (loro-dev/loro#1154).
+    /// Undo uses the same scope with its identity plans; see `context/undo-atomicity.md`.
     pub(crate) fn apply_diff_all_or_nothing(
         &self,
         diff: DiffBatch,
@@ -1543,6 +1997,14 @@ impl LoroDoc {
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
+        }
+
+        // Rollback checks the state out through the current frontiers. If that
+        // history cannot be read, refuse before the batch mutates anything.
+        {
+            let oplog = self.oplog.lock();
+            let frontiers = self.state.lock().frontiers.clone();
+            frontiers_to_vv_or_not_found(&oplog, &frontiers)?;
         }
 
         let scope = self.begin_apply_diff_scope();
@@ -1555,11 +2017,30 @@ impl LoroDoc {
         if let Some(scope) = scope {
             if result.is_ok() {
                 self.end_apply_diff_scope(scope);
-            } else {
-                self.rollback_apply_diff_scope(scope);
+            } else if let Err(err) = self.rollback_apply_diff_scope(scope) {
+                return Err(err);
             }
         }
         result
+    }
+
+    /// Undo owns the writer gate and a fresh transaction. Losing its rollback
+    /// scope or failing to restore state is an invariant failure, not a normal
+    /// error that callers could safely retry on a partly changed document.
+    fn finish_undo_rollback(&self, scope: u64, succeeded: bool) {
+        if succeeded {
+            self.end_apply_diff_scope(scope);
+        } else {
+            assert!(
+                self.txn
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|txn| txn.rollback_scope_is_intact(scope)),
+                "undo lost its exclusive rollback scope"
+            );
+            self.rollback_apply_diff_scope(scope)
+                .expect("undo rollback must restore the document");
+        }
     }
 
     /// Marks where the batch starts in the transaction it will run in.
@@ -1568,8 +2049,6 @@ impl LoroDoc {
     /// to run it in (the batch then fails before it applies anything) or another thread's
     /// batch runs in it.
     fn begin_apply_diff_scope(&self) -> Option<u64> {
-        static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
         let mut guard = self.txn.lock();
         if guard.is_none() && !cfg!(target_arch = "wasm32") && self.can_edit() {
             // Like the handlers' `with_txn`, which the batch's first op would call
@@ -1577,7 +2056,12 @@ impl LoroDoc {
             self.start_auto_commit();
             guard = self.txn.lock();
         }
-        let txn = guard.as_mut()?;
+        self.begin_apply_diff_scope_with_txn(guard.as_mut()?)
+    }
+
+    /// Also used by undo while it holds the preparation transaction guard.
+    fn begin_apply_diff_scope_with_txn(&self, txn: &mut Transaction) -> Option<u64> {
+        static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if txn.has_rollback_scope() {
             return None;
         }
@@ -1602,7 +2086,7 @@ impl LoroDoc {
     /// rollback scope, so that the diff calculator can compute the checkout from the batch's
     /// last op back to the version before the batch; then the scope is rolled back and the
     /// ops before the batch are put back into the DAG's version as pending local ops.
-    fn rollback_apply_diff_scope(&self, scope: u64) {
+    fn rollback_apply_diff_scope(&self, scope: u64) -> LoroResult<()> {
         let mut guard = self.txn.lock();
         let Some(txn) = guard
             .as_mut()
@@ -1615,7 +2099,7 @@ impl LoroDoc {
                 txn.end_rollback_scope(scope);
             }
             self.state.lock().end_local_rollback(scope);
-            return;
+            return Ok(());
         };
 
         let batch = txn.roll_back_scope(scope);
@@ -1664,39 +2148,35 @@ impl LoroDoc {
                 batch_last,
                 Frontiers::from_id(ID::new(peer, batch.batch_end - 1))
             );
-            let from = oplog
-                .dag
-                .frontiers_to_vv(&batch_last)
-                .expect("the batch's ops are in the DAG");
-            let to = oplog
-                .dag
-                .frontiers_to_vv(&before_batch)
-                .expect("the version before the batch is in the DAG");
-            let (diff, diff_mode) = DiffCalculator::new(false).calc_diff_internal(
-                &oplog,
-                &from,
-                &batch_last,
-                &to,
-                &before_batch,
-                None,
-            );
-            // `DocState::apply_diff` refuses to run inside a transaction, and records nothing
-            // without its event recorder.
-            state.abort_txn();
-            let recorder = state.take_event_recorder();
-            state
-                .apply_diff(
+            let undone = (|| -> LoroResult<()> {
+                let from = frontiers_to_vv_or_not_found(&oplog, &batch_last)?;
+                let to = frontiers_to_vv_or_not_found(&oplog, &before_batch)?;
+                let (diff, diff_mode) = DiffCalculator::new(false).try_calc_diff_internal(
+                    &oplog,
+                    &from,
+                    &batch_last,
+                    &to,
+                    &before_batch,
+                    None,
+                )?;
+                // `DocState::apply_diff` refuses to run inside a transaction, and records nothing
+                // without its event recorder.
+                state.abort_txn();
+                let recorder = state.take_event_recorder();
+                let applied = state.apply_diff(
                     InternalDocDiff {
                         origin: Default::default(),
                         by: EventTriggerKind::Checkout,
                         diff: Cow::Owned(diff),
-                        new_version: Cow::Owned(before_batch),
+                        new_version: Cow::Owned(before_batch.clone()),
                     },
                     diff_mode,
-                )
-                .expect("undoing the ops of a failed apply_diff from the state");
-            state.restore_event_recorder(recorder);
-            state.resume_txn();
+                );
+                state.restore_event_recorder(recorder);
+                state.resume_txn();
+                applied
+            })();
+            // The temporary change must not stay in the op log if the checkout cannot be read.
             oplog.rollback_import_keeping_arena(&state);
             if txn_ops_before > 0 {
                 oplog.dag.update_version_on_new_local_op(
@@ -1707,14 +2187,16 @@ impl LoroDoc {
                 );
                 oplog.refresh_visible_op_count();
             }
+            undone?;
         }
         state.finish_local_rollback(scope, batch.peer, batch.batch_start);
+        Ok(())
     }
 
     /// Apply a diff to the current state.
     ///
-    /// This method will not recreate containers with the same [ContainerID]s.
-    /// While this can be convenient in certain cases, it can break several internal invariants:
+    /// Regular containers are recreated with new [ContainerID]s. Reusing their
+    /// original IDs could break several internal invariants:
     ///
     /// 1. Each container should appear only once in the document. Allowing containers with the same ID
     ///    would result in multiple instances of the same container in the document.
@@ -1722,6 +2204,9 @@ impl LoroDoc {
     ///
     /// However, the diff may contain operations that depend on container IDs.
     /// Therefore, users need to provide a `container_remap` to record and retrieve the container ID remapping.
+    /// This remapping applies to the diff/undo workflow, not to imported operations.
+    /// Mergeable children instead restore a deterministic parent/key/type marker;
+    /// their identity is preserved only when the parent identity is preserved.
     ///
     /// With `align_revived_mergeable` (a [`DiffBatch::full_state`] batch), a mergeable child the
     /// batch re-activates carries its full state (no entry means empty), which is aligned with
@@ -1735,9 +2220,30 @@ impl LoroDoc {
         skip_unreachable: bool,
         align_revived_mergeable: bool,
     ) -> LoroResult<()> {
+        self.apply_diff_with_movable_undo(
+            diff,
+            container_remap,
+            skip_unreachable,
+            align_revived_mergeable,
+            &mut Default::default(),
+            &mut Default::default(),
+        )
+    }
+
+    fn apply_diff_with_movable_undo(
+        &self,
+        mut diff: DiffBatch,
+        container_remap: &mut FxHashMap<ContainerID, ContainerID>,
+        skip_unreachable: bool,
+        align_revived_mergeable: bool,
+        movable_plans: &mut FxHashMap<ContainerID, crate::undo::movable_list::Plan>,
+        element_remap: &mut crate::undo::movable_list::ElementRemap,
+    ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
+
+        self.order_mergeable_removals(&mut diff, container_remap);
 
         // When the batch holds unknown containers, its full states are aligned
         // before anything is applied, so the check sees what is applied; the
@@ -1749,14 +2255,13 @@ impl LoroDoc {
             } else {
                 FullStatePlan::default()
             };
-        // Undo applies its diff without a rollback (`apply_diff` and
-        // `revert_to` roll back a failed batch), so reject the diff before
-        // touching the doc if it needs an unknown container.
+        // Reject unsupported container recreation before touching the doc.
         let predicted_skips = self.check_apply_diff_creates_no_unknown_container(
             &diff,
             align_revived_mergeable.then_some(&plan),
             container_remap,
             skip_unreachable,
+            movable_plans,
         )?;
 
         let mut ans: LoroResult<()> = Ok(());
@@ -1790,12 +2295,23 @@ impl LoroDoc {
                 self.state.lock().ensure_container(&id);
             }
 
-            if skip_unreachable
-                && !remapped
-                && !is_full_state
-                && !self.state.lock().get_reachable(&id)
-            {
-                continue;
+            if skip_unreachable && !is_full_state {
+                let mut state = self.state.lock();
+                // A remapped target is normally recreated by this batch and is
+                // applied even before it is attached. An earlier undo may have
+                // recreated it, though, and it may have been deleted since:
+                // writing to it would fail with `ContainerDeleted`, so skip it
+                // like any other unreachable container.
+                let skip = if remapped {
+                    self.arena
+                        .id_to_idx(&id)
+                        .is_some_and(|idx| state.is_deleted(idx))
+                } else {
+                    !state.get_reachable(&id)
+                };
+                if skip {
+                    continue;
+                }
             }
             debug_assert!(
                 !predicted_skips.contains(&batch_id),
@@ -1845,7 +2361,18 @@ impl LoroDoc {
                 );
                 diff
             };
-            if let Err(e) = h.apply_diff(diff, container_remap, &mut full_state_targets) {
+            let result = if let Some(movable) = movable_plans.remove(&batch_id) {
+                let Handler::MovableList(list) = &h else {
+                    unreachable!()
+                };
+                movable.apply(list, diff, container_remap, element_remap)
+            } else {
+                h.apply_diff(diff, container_remap, &mut full_state_targets)
+            };
+            // Fault injection after real operations exercises rollback.
+            #[cfg(test)]
+            let result = result.and_then(|()| after_apply_diff_handler());
+            if let Err(e) = result {
                 debug_assert!(
                     !crate::handler::is_unknown_container_creation_err(&e),
                     "the unknown container check missed {e:?} in {batch_id}"
@@ -1882,6 +2409,106 @@ impl LoroDoc {
         }
 
         ans
+    }
+
+    /// Apply edits to a visible mergeable subtree before a map diff hides it.
+    /// Its deterministic id can be re-ensured later, so skipping those edits
+    /// would retain content that undo was meant to remove (#1255). Ordering
+    /// also keeps ordinary descendants writable without bypassing the
+    /// transaction's deleted-container check. Already hidden subtrees retain
+    /// the usual skip behavior.
+    fn order_mergeable_removals(
+        &self,
+        diff: &mut DiffBatch,
+        container_remap: &FxHashMap<ContainerID, ContainerID>,
+    ) {
+        if diff.order.len() <= 1 {
+            return;
+        }
+        let mut removals = FxHashMap::default();
+        for (i, (id, edit)) in diff.iter().enumerate() {
+            let crate::event::Diff::Map(map) = edit else {
+                continue;
+            };
+            let (target, _) = resolve_container_remap(id.clone(), container_remap);
+            // Like the unknown-container preflight, inspect existing state
+            // without materializing a new root before the batch is accepted.
+            if (target.is_root()
+                && !target.is_mergeable()
+                && self.arena.id_to_idx(&target).is_none())
+                || !self.has_container(&target)
+            {
+                continue;
+            }
+            let Handler::Map(handler) = Handler::new_attached(target.clone(), self.clone()) else {
+                continue;
+            };
+            for (key, value) in &map.updated {
+                let Some(LoroValue::Container(old)) = handler.get(key) else {
+                    continue;
+                };
+                if !old.is_mergeable() {
+                    continue;
+                }
+                let new = value
+                    .value
+                    .as_ref()
+                    .and_then(diff_value_container_id)
+                    .map(|cid| {
+                        if cid.is_mergeable() {
+                            ContainerID::new_mergeable(&target, key, cid.container_type())
+                        } else {
+                            resolve_container_remap(cid, container_remap).0
+                        }
+                    });
+                if new.as_ref() != Some(&old) {
+                    removals.insert(old, i);
+                }
+            }
+        }
+        if removals.is_empty() {
+            return;
+        }
+
+        // Stable topological order: each reachable descendant must precede
+        // the map entry removing its mergeable ancestor. All dependencies
+        // follow the arena ancestry, so they cannot form a cycle.
+        let mut dependents = vec![Vec::new(); diff.order.len()];
+        let mut pending = vec![0usize; diff.order.len()];
+        for (i, id) in diff.order.iter().enumerate() {
+            let (target, _) = resolve_container_remap(id.clone(), container_remap);
+            if !self.state.lock().get_reachable(&target) {
+                continue;
+            }
+            for ancestor in self.arena_ancestors_and_self(&target) {
+                if let Some(&parent) = removals.get(&ancestor) {
+                    dependents[i].push(parent);
+                    pending[parent] += 1;
+                }
+            }
+        }
+        let mut ready: std::collections::BinaryHeap<_> = pending
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count == 0)
+            .map(|(i, _)| std::cmp::Reverse(i))
+            .collect();
+        let mut order = Vec::with_capacity(diff.order.len());
+        while let Some(std::cmp::Reverse(i)) = ready.pop() {
+            order.push(diff.order[i].clone());
+            for &parent in &dependents[i] {
+                pending[parent] -= 1;
+                if pending[parent] == 0 {
+                    ready.push(std::cmp::Reverse(parent));
+                }
+            }
+        }
+        assert_eq!(
+            order.len(),
+            diff.order.len(),
+            "cyclic mergeable removal order"
+        );
+        diff.order = order;
     }
 
     /// How `_apply_diff` treats a full-state batch holding unknown containers,
@@ -2019,6 +2646,7 @@ impl LoroDoc {
         plan: Option<&FullStatePlan>,
         container_remap: &FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
+        movable_plans: &FxHashMap<ContainerID, crate::undo::movable_list::Plan>,
     ) -> LoroResult<FxHashSet<ContainerID>> {
         let mut predicted_skips = FxHashSet::default();
         if !diff.iter().any(|(_, d)| diff_has_unknown_value(d)) {
@@ -2092,6 +2720,13 @@ impl LoroDoc {
                     }
                 }
                 crate::event::Diff::List(delta) => {
+                    if let Some(native) = movable_plans.get(id).and_then(|p| p.preflight()) {
+                        fresh.extend(native.creates.iter().cloned());
+                        for child in &native.removes {
+                            removed.entry(child.clone()).or_insert(i);
+                        }
+                        continue;
+                    }
                     let values: FxHashSet<ContainerID> = inserted_container_ids(delta)
                         .map(|c| resolve_container_remap(c, container_remap).0)
                         .collect();
@@ -2176,6 +2811,14 @@ impl LoroDoc {
                     .values()
                     .filter_map(|v| v.value.as_ref().and_then(diff_value_container_id))
                     .find(|c| c.is_unknown() && !c.is_mergeable()),
+                crate::event::Diff::List(delta)
+                    if movable_plans.get(id).and_then(|p| p.preflight()).is_some() =>
+                {
+                    let _ = delta;
+                    movable_plans[id]
+                        .preflight()
+                        .and_then(|p| p.creates.iter().find(|c| c.is_unknown()).cloned())
+                }
                 crate::event::Diff::List(delta) => match &handler {
                     // Only an existing MovableList can move an element instead
                     // of creating it
@@ -2257,7 +2900,11 @@ impl LoroDoc {
         a: &Frontiers,
         b: &Frontiers,
     ) -> Result<Option<Ordering>, FrontiersNotIncluded> {
-        self.oplog().lock().cmp_frontiers(a, b)
+        let oplog = self.oplog.lock();
+        oplog
+            .check_history_parsable()
+            .map_err(FrontiersNotIncluded::unreadable)?;
+        oplog.cmp_frontiers(a, b)
     }
 
     pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
@@ -2284,29 +2931,230 @@ impl LoroDoc {
         sub
     }
 
+    /// Import a batch of updates or snapshots, in any order.
+    ///
+    /// This is not all-or-nothing. A blob that fails on its own does not undo the
+    /// others: the batch returns the error of the last blob that failed, and keeps what
+    /// the other blobs imported, including a dep that lets parked changes apply. Only a
+    /// failure of the closing checkout rolls the whole batch back. So an `Err` does not
+    /// mean that nothing was applied. [`Self::import_batch_detailed`] returns what
+    /// happened to each blob.
     // PERF: opt
     #[tracing::instrument(skip_all)]
     pub fn import_batch(&self, bytes: &[Vec<u8>]) -> LoroResult<ImportStatus> {
+        self.import_batch_with_history_mode(bytes, false)
+    }
+
+    /// Like [`Self::import_batch`]. `json_lossy` is the same opt-in as
+    /// [`Self::import_with_history_mode`].
+    pub fn import_batch_with_history_mode(
+        &self,
+        bytes: &[Vec<u8>],
+        json_lossy: bool,
+    ) -> LoroResult<ImportStatus> {
+        self.check_import_not_nested()?;
+        let values = if json_lossy {
+            ImportedValues::JsonLossy
+        } else {
+            ImportedValues::Exact
+        };
         if bytes.is_empty() {
             return Ok(ImportStatus::default());
         }
 
         if bytes.len() == 1 {
-            return self.import(&bytes[0]);
+            return self.import_with_history_mode(&bytes[0], Default::default(), json_lossy);
         }
 
-        let mut success = VersionRange::default();
-        let mut meta_arr = bytes
+        // Metadata that does not decode fails the batch before anything is imported.
+        let blobs = bytes
             .iter()
-            .map(|b| Ok((LoroDoc::decode_import_blob_meta(b, false)?, b)))
-            .collect::<LoroResult<Vec<(ImportBlobMetadata, &Vec<u8>)>>>()?;
-        meta_arr.sort_by(|a, b| {
-            a.0.mode
-                .cmp(&b.0.mode)
-                .then(b.0.change_num.cmp(&a.0.change_num))
+            .enumerate()
+            .map(|(index, blob)| {
+                let meta = LoroDoc::decode_import_blob_meta(blob, false)?;
+                Ok((index, meta, blob.as_slice()))
+            })
+            .collect::<LoroResult<Vec<_>>>()?;
+        let run = self.import_blobs_as_batch(blobs, values)?;
+        if let Some(err) = run.rollback_error {
+            return Err(err);
+        }
+        // The last blob to fail, in the order they were imported.
+        if let Some(err) = run
+            .results
+            .into_iter()
+            .rev()
+            .find_map(|(_, result)| result.err())
+        {
+            return Err(err);
+        }
+
+        Ok(ImportStatus {
+            success: run.success,
+            pending: non_empty(run.pending),
+        })
+    }
+
+    /// Import a batch as [`Self::import_batch`] does, and return what happened to each
+    /// blob instead of the error of one of them.
+    ///
+    /// - `Err`: the call was refused and no blob was tried. That is
+    ///   [`LoroError::ImportWhenInTxn`], while a manual [`Transaction`] is open or when
+    ///   called from an event or pre-commit callback of this doc.
+    /// - `Ok`: [`ImportBatchDetail::blobs`] has one [`ImportBlobOutcome`] per blob, in
+    ///   the order of `bytes`. A blob that fails on its own is `Failed` and the others
+    ///   are imported.
+    ///
+    /// Only the closing checkout applies a batch to the state. When it fails, the whole
+    /// batch is rolled back and the doc is as it was before the call. The error is then
+    /// in [`ImportBatchDetail::rollback_error`], and every blob that had imported is
+    /// `RolledBack`. That checkout checks the batch as a whole, so it cannot say which
+    /// blob it rejected: import them one by one to find it. A blob that failed on its
+    /// own keeps `Failed`.
+    ///
+    /// It differs from `import_batch` for one input: a blob whose metadata does not
+    /// decode ([`Self::decode_import_blob_meta`]) is `Failed` and the others are imported,
+    /// where `import_batch` returns that error before it imports anything. When none of
+    /// them decode, this returns before [`Self::import_blobs_as_batch`], as
+    /// `import_batch` does: that section would commit the local transaction and, with
+    /// detached editing, renew the peer id. A batch of one is a plain import in both,
+    /// which the state checks at once, so its failure is `Failed` and never a rollback.
+    pub fn import_batch_detailed(&self, bytes: &[Vec<u8>]) -> LoroResult<ImportBatchDetail> {
+        self.import_batch_detailed_with_history_mode(bytes, false)
+    }
+
+    /// Like [`Self::import_batch_detailed`]. `json_lossy` is the same opt-in as
+    /// [`Self::import_with_history_mode`].
+    pub fn import_batch_detailed_with_history_mode(
+        &self,
+        bytes: &[Vec<u8>],
+        json_lossy: bool,
+    ) -> LoroResult<ImportBatchDetail> {
+        self.check_import_not_nested()?;
+        let values = if json_lossy {
+            ImportedValues::JsonLossy
+        } else {
+            ImportedValues::Exact
+        };
+        if bytes.is_empty() {
+            let pending = self.oplog.lock().pending_changes.version_range();
+            return Ok(ImportBatchDetail {
+                blobs: Vec::new(),
+                status: ImportStatus {
+                    success: Default::default(),
+                    pending: non_empty(pending),
+                },
+                rollback_error: None,
+            });
+        }
+
+        if bytes.len() == 1 {
+            // A plain import, as in `import_batch`. The pending range is read under
+            // the same transaction lock.
+            let (result, pending) = self.with_barrier(|| {
+                let result = self._import_with(&bytes[0], Default::default(), values);
+                (result, self.oplog.lock().pending_changes.version_range())
+            });
+            let (blob, success) = match result {
+                Ok(status) => {
+                    let success = status.success.clone();
+                    (ImportBlobOutcome::Imported(status), success)
+                }
+                // Only the transaction checks return this, before the blob is tried.
+                Err(LoroError::ImportWhenInTxn) => return Err(LoroError::ImportWhenInTxn),
+                Err(err) => (ImportBlobOutcome::Failed(err), Default::default()),
+            };
+            return Ok(ImportBatchDetail {
+                blobs: vec![blob],
+                status: ImportStatus {
+                    success,
+                    pending: non_empty(pending),
+                },
+                rollback_error: None,
+            });
+        }
+
+        let mut outcomes: Vec<Option<ImportBlobOutcome>> = Vec::with_capacity(bytes.len());
+        let mut blobs = Vec::with_capacity(bytes.len());
+        for (index, blob) in bytes.iter().enumerate() {
+            match LoroDoc::decode_import_blob_meta(blob, false) {
+                Ok(meta) => {
+                    blobs.push((index, meta, blob.as_slice()));
+                    outcomes.push(None);
+                }
+                // Unlike `import_batch`, the other blobs are still imported.
+                Err(err) => outcomes.push(Some(ImportBlobOutcome::Failed(err))),
+            }
+        }
+
+        // Nothing decoded, so there is nothing to import. `import_batch` returns
+        // before this critical section; entering it would commit the local
+        // transaction and, when detached editing is on, renew the peer id.
+        if blobs.is_empty() {
+            let pending = self.oplog.lock().pending_changes.version_range();
+            return Ok(ImportBatchDetail {
+                blobs: outcomes
+                    .into_iter()
+                    .map(|outcome| outcome.expect("every blob failed to decode"))
+                    .collect(),
+                status: ImportStatus {
+                    success: Default::default(),
+                    pending: non_empty(pending),
+                },
+                rollback_error: None,
+            });
+        }
+
+        let run = self.import_blobs_as_batch(blobs, values)?;
+        let rolled_back = run.rollback_error.is_some();
+        for (index, result) in run.results {
+            outcomes[index] = Some(match result {
+                Err(err) => ImportBlobOutcome::Failed(err),
+                // Nothing of the batch is left, so this blob is not in the doc either.
+                Ok(_) if rolled_back => ImportBlobOutcome::RolledBack,
+                Ok(status) => ImportBlobOutcome::Imported(status),
+            });
+        }
+
+        Ok(ImportBatchDetail {
+            blobs: outcomes
+                .into_iter()
+                .map(|outcome| outcome.expect("the batch imports every blob it is given"))
+                .collect(),
+            status: ImportStatus {
+                success: run.success,
+                pending: non_empty(run.pending),
+            },
+            rollback_error: run.rollback_error,
+        })
+    }
+
+    /// The critical section of a batch import, for blobs whose metadata decoded:
+    /// `(index in the caller's input, metadata, bytes)`.
+    ///
+    /// Returns `Err` only when the batch is refused before anything changes. A blob
+    /// that fails, and a failed closing checkout, are in the [`BatchRun`].
+    fn import_blobs_as_batch(
+        &self,
+        mut blobs: Vec<(usize, ImportBlobMetadata, &[u8])>,
+        values: ImportedValues,
+    ) -> LoroResult<BatchRun> {
+        let mut success = VersionRange::default();
+        blobs.sort_by(|a, b| {
+            a.1.mode
+                .cmp(&b.1.mode)
+                .then(b.1.change_num.cmp(&a.1.change_num))
         });
 
         let (options, txn) = self.implicit_commit_then_stop();
+        // Before anything changes. Holding the transaction lock keeps a manual
+        // transaction from starting until the batch ends, so this is checked once.
+        if self.state.lock().is_in_txn() {
+            drop(txn);
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::ImportWhenInTxn);
+        }
+
         // Why we should keep locking `txn` here
         //
         // In a multi-threaded environment, `import_batch` used to drop the txn lock
@@ -2338,16 +3186,38 @@ impl LoroDoc {
         // owns that cleanup and the blob loop runs inside `catch_unwind` so it also
         // runs before a panic is re-raised.
         let was_attached = !self.is_detached();
+        // A snapshot can initialize state lazily, just as in `import`, even
+        // with parked changes. Keep their original claims for batch rollback.
+        // Keep the pre-snapshot arena checkpoint so a failed closing checkout
+        // can discard the snapshot's state as well as the following updates.
+        let snapshot_checkpoint = if was_attached
+            && blobs.first().is_some_and(|blob| {
+                matches!(
+                    blob.1.mode,
+                    encoding::EncodedBlobMode::Snapshot
+                        | encoding::EncodedBlobMode::ShallowSnapshot
+                )
+            }) {
+            let oplog = self.oplog.lock();
+            let mut state = self.state.lock();
+            (oplog.dag().is_empty() && state.can_import_snapshot()).then(|| BatchSnapshotRollback {
+                arena: oplog.arena.checkpoint_for_rollback(),
+                empty_containers: state.store.iter_all_container_ids().collect(),
+                pending: oplog.pending_changes.clone(),
+            })
+        } else {
+            None
+        };
         self.set_detached(true);
         {
             let mut oplog = self.oplog.lock();
             oplog.batch_importing = true;
-            // The batch only touches the `OpLog` (we are detached), so a rollback
+            // The history-only path touches just the `OpLog`, so a rollback
             // scope spanning the whole batch lets `BatchImportGuard::finish` restore
             // the pre-batch version if the closing reattach cannot apply the imported
             // changes to `DocState`. Without it the doc would be left detached at a
             // version it can never check out.
-            if was_attached {
+            if was_attached && snapshot_checkpoint.is_none() {
                 oplog.begin_import_rollback();
             }
         }
@@ -2357,42 +3227,71 @@ impl LoroDoc {
             was_attached,
             txn: Some(txn),
             options,
+            snapshot_checkpoint,
             #[cfg(debug_assertions)]
             finished: false,
         };
 
         // Catch here rather than in a `Drop`: releasing a mutex guard while a panic is
         // in flight poisons that mutex, so the reattach has to happen after unwinding
-        // has stopped. Under `panic = "abort"` (e.g. wasm) nothing is caught and the
-        // process dies with the document untouched.
+        // has stopped. Under `panic = "abort"` (e.g. wasm) a genuine panic still
+        // terminates execution; only returned errors can be recovered there.
         let loop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut err = None;
-            for (_meta, data) in meta_arr {
+            let mut results = Vec::with_capacity(blobs.len());
+            for (order, (index, _meta, data)) in blobs.into_iter().enumerate() {
                 #[cfg(test)]
                 take_panic_at_batch_import_blob_for_test();
-                match guard.doc._import_with(data, Default::default()) {
-                    Ok(s) => {
-                        for (peer, (start, end)) in s.success.iter() {
-                            match success.0.entry(*peer) {
-                                Entry::Occupied(mut e) => {
-                                    e.get_mut().1 = *end.max(&e.get().1);
-                                }
-                                Entry::Vacant(e) => {
-                                    e.insert((*start, *end));
-                                }
+                let result = if let Some(checkpoint) =
+                    guard.snapshot_checkpoint.as_ref().filter(|_| order == 0)
+                {
+                    // Do not emit the snapshot event until the closing checkout
+                    // succeeds. Its state is part of the batch's rollback scope.
+                    let result = parse_header_and_body(data, true).and_then(|parsed| {
+                        guard.doc.init_snapshot_preserving_pending(
+                            parsed.mode,
+                            parsed.body,
+                            Default::default(),
+                            values,
+                        )
+                    });
+                    if result.is_err() {
+                        // The standalone decoder resets a failed snapshot to an
+                        // empty store. Restore pre-existing empty handles, too.
+                        let mut state = guard.doc.state.lock();
+                        for id in &checkpoint.empty_containers {
+                            state.ensure_container(id);
+                        }
+                    }
+                    let mut oplog = guard.doc.oplog.lock();
+                    // Snapshot decoding installs a new DAG; start the ordinary
+                    // suffix journal only after that installation (or its reset).
+                    oplog.batch_importing = true;
+                    oplog.begin_import_rollback();
+                    result
+                } else {
+                    guard
+                        .doc
+                        .import_without_emitting(data, Default::default(), values)
+                };
+                if let Ok(s) = &result {
+                    for (peer, (start, end)) in s.success.iter() {
+                        match success.0.entry(*peer) {
+                            Entry::Occupied(mut e) => {
+                                e.get_mut().1 = *end.max(&e.get().1);
+                            }
+                            Entry::Vacant(e) => {
+                                e.insert((*start, *end));
                             }
                         }
                     }
-                    Err(e) => {
-                        err = Some(e);
-                    }
                 }
+                results.push((index, result));
             }
-            err
+            results
         }));
 
-        let err = match loop_result {
-            Ok(err) => err,
+        let results = match loop_result {
+            Ok(results) => results,
             Err(payload) => {
                 // Reattach first, then re-raise the original panic. `finish` can panic
                 // itself when the interrupted blob poisoned a doc lock; that document
@@ -2404,18 +3303,15 @@ impl LoroDoc {
             }
         };
 
-        let pending = guard.finish()?;
-        if let Some(err) = err {
-            return Err(err);
+        let (rollback_error, pending) = guard.finish();
+        if rollback_error.is_some() {
+            success = VersionRange::default();
         }
-
-        Ok(ImportStatus {
+        Ok(BatchRun {
+            results,
             success,
-            pending: if pending.is_empty() {
-                None
-            } else {
-                Some(pending)
-            },
+            pending,
+            rollback_error,
         })
     }
 
@@ -2437,19 +3333,37 @@ impl LoroDoc {
         self.state.lock().get_deep_value_with_id()
     }
 
+    /// [`Self::try_checkout_to_latest`] for a caller that cannot handle an error.
+    ///
+    /// # Panics
+    ///
+    /// Where that method returns an error, once no lock is held, so the doc stays usable.
     pub fn checkout_to_latest(&self) {
-        let (options, _guard) = self.implicit_commit_then_stop();
+        self.try_checkout_to_latest()
+            .unwrap_or_else(|err| panic!("checkout to the latest version failed: {err}"));
+    }
+
+    /// Check the state out to the latest version of the op log and attach it.
+    ///
+    /// A detached import does not touch the state, so history that the state rejects,
+    /// such as a list insert past the end from a forged update, can be in the op log
+    /// and fail here. The doc then stays detached at its version and usable. It also
+    /// fails while a manual transaction is open, see [`Self::checkout`].
+    pub fn try_checkout_to_latest(&self) -> LoroResult<()> {
+        let (options, guard) = self.implicit_commit_then_stop();
         if !self.is_detached() {
-            drop(_guard);
+            drop(guard);
             self.renew_txn_if_auto_commit(options);
-            return;
+            return Ok(());
         }
 
-        self._checkout_to_latest_without_commit(true)
-            .expect("checkout to oplog frontiers should succeed");
-        self.emit_events();
-        drop(_guard);
+        let result = self._checkout_to_latest_without_commit(true);
+        if result.is_ok() {
+            self.emit_events();
+        }
+        drop(guard);
         self.renew_txn_if_auto_commit(options);
+        result
     }
 
     /// NOTE: The caller of this method should ensure the txn is locked and set to None
@@ -2461,6 +3375,7 @@ impl LoroDoc {
             to_commit_then_renew,
             "checkout".into(),
             EventTriggerKind::Checkout,
+            true,
         )
     }
 
@@ -2473,6 +3388,7 @@ impl LoroDoc {
             to_commit_then_renew,
             origin,
             EventTriggerKind::Import,
+            false,
         )
     }
 
@@ -2481,6 +3397,7 @@ impl LoroDoc {
         to_commit_then_renew: bool,
         origin: InternalString,
         triggered_by: EventTriggerKind,
+        emit_events: bool,
     ) -> LoroResult<()> {
         tracing::info_span!("CheckoutToLatest", peer = self.peer_id()).in_scope(|| {
             let f = self.oplog_frontiers();
@@ -2494,7 +3411,11 @@ impl LoroDoc {
                 triggered_by,
             )?;
             // We don't need to shrink frontiers because oplog's frontiers are already shrinked.
-            this.emit_events();
+            // Snapshot replay is part of a larger atomic import. Its events
+            // must stay queued until pending replay / batch validation succeeds.
+            if emit_events {
+                this.emit_events();
+            }
             if this.config.detached_editing() {
                 this.renew_peer_id();
             }
@@ -2508,6 +3429,10 @@ impl LoroDoc {
     ///
     /// This will make the current [DocState] detached from the latest version of [OpLog].
     /// Any further import will not be reflected on the [DocState], until user call [LoroDoc::attach()]
+    ///
+    /// Returns [`LoroError::TransactionError`] while a manual [`Transaction`] is open:
+    /// its ops are in the DAG and not in the change store yet, so the history cannot
+    /// be read. Commit it first.
     pub fn checkout(&self, frontiers: &Frontiers) -> LoroResult<()> {
         // Checked here and not in `_checkout_without_emitting`: undo, `checkout_to_latest`
         // and the exporters call that and cannot return this error.
@@ -2567,6 +3492,14 @@ impl LoroDoc {
                     .into_boxed_str(),
             ));
         }
+        // Barriers end the auto-commit transaction, so this is a manual one.
+        if self.state.lock().is_in_txn() {
+            return Err(LoroError::TransactionError(
+                "cannot check out while a transaction is open; commit it first"
+                    .to_string()
+                    .into_boxed_str(),
+            ));
+        }
         let from_frontiers = self.state_frontiers();
         loro_common::info!(
             "checkout from={:?} to={:?} cur_vv={:?}",
@@ -2586,7 +3519,7 @@ impl LoroDoc {
         }
 
         let frontiers = if to_shrink_frontiers {
-            shrink_frontiers(frontiers, &oplog.dag).map_err(LoroError::FrontiersNotFound)?
+            crate::version::try_shrink_frontiers(frontiers, &oplog.dag)?
         } else {
             frontiers.clone()
         };
@@ -2603,24 +3536,33 @@ impl LoroDoc {
             }
         }
 
-        let before = oplog.dag.frontiers_to_vv(&state.frontiers).ok_or_else(|| {
-            LoroError::NotFoundError(
-                format!(
-                    "Cannot find the current state version {:?}",
-                    state.frontiers
+        let before = oplog
+            .dag
+            .try_frontiers_to_vv(&state.frontiers)?
+            .ok_or_else(|| {
+                LoroError::NotFoundError(
+                    format!(
+                        "Cannot find the current state version {:?}",
+                        state.frontiers
+                    )
+                    .into_boxed_str(),
                 )
-                .into_boxed_str(),
-            )
-        })?;
-        let Some(after) = &oplog.dag.frontiers_to_vv(&frontiers) else {
+            })?;
+        let Some(after) = &oplog.dag.try_frontiers_to_vv(&frontiers)? else {
             return Err(LoroError::NotFoundError(
                 format!("Cannot find the specified version {:?}", frontiers).into_boxed_str(),
             ));
         };
 
+        let (diff, diff_mode) = calc.try_calc_diff_internal(
+            &oplog,
+            &before,
+            &state.frontiers,
+            after,
+            &frontiers,
+            None,
+        )?;
         self.set_detached(true);
-        let (diff, diff_mode) =
-            calc.calc_diff_internal(&oplog, &before, &state.frontiers, after, &frontiers, None);
         state.apply_diff(
             InternalDocDiff {
                 origin,
@@ -2648,6 +3590,34 @@ impl LoroDoc {
     #[inline]
     pub fn frontiers_to_vv(&self, frontiers: &Frontiers) -> Option<VersionVector> {
         self.oplog.lock().dag.frontiers_to_vv(frontiers)
+    }
+
+    /// Converts frontiers to a version vector, reporting unreadable history.
+    pub fn try_frontiers_to_vv(&self, frontiers: &Frontiers) -> LoroResult<Option<VersionVector>> {
+        let oplog = self.oplog.lock();
+        oplog.check_history_parsable()?;
+        oplog.dag.try_frontiers_to_vv(frontiers)
+    }
+
+    /// Converts a version vector to frontiers, reporting unreadable history.
+    pub fn try_vv_to_frontiers(&self, vv: &VersionVector) -> LoroResult<Frontiers> {
+        let oplog = self.oplog.lock();
+        oplog.check_history_parsable()?;
+        oplog.dag.try_vv_to_frontiers(vv)
+    }
+
+    /// Removes redundant frontiers, reporting unreadable history or an absent id.
+    pub fn try_minimize_frontiers(&self, frontiers: &Frontiers) -> LoroResult<Frontiers> {
+        let oplog = self.oplog.lock();
+        oplog.check_history_parsable()?;
+        crate::version::try_shrink_frontiers(frontiers, &oplog.dag)
+    }
+
+    /// Reads change metadata, distinguishing unreadable history from an absent id.
+    pub fn try_get_change(&self, id: ID) -> LoroResult<Option<ChangeMeta>> {
+        let oplog = self.oplog.lock();
+        let change = oplog.try_get_change_at(id)?;
+        Ok(change.as_deref().map(ChangeMeta::from_change))
     }
 
     /// Import ops from other doc.
@@ -2755,7 +3725,24 @@ impl LoroDoc {
     }
 
     pub fn query_pos(&self, pos: &Cursor) -> Result<PosQueryResult, CannotFindRelativePosition> {
-        self.query_pos_internal(pos, true)
+        match self.query_pos_internal(pos, true) {
+            Ok(ans) => Ok(ans),
+            Err(QueryPosError::Missing(err)) => Err(err),
+            // `CannotFindRelativePosition` is `Copy` and has no room for the
+            // decode error. `HistoryUnreadable` is the non-panicking mapping.
+            Err(QueryPosError::History(_)) => Err(CannotFindRelativePosition::HistoryUnreadable),
+        }
+    }
+
+    /// [`query_pos`](Self::query_pos), preserving a decode error from unreadable history.
+    pub fn try_get_cursor_pos(&self, pos: &Cursor) -> LoroResult<PosQueryResult> {
+        match self.query_pos_internal(pos, true) {
+            Ok(ans) => Ok(ans),
+            Err(QueryPosError::History(err)) => Err(err),
+            Err(QueryPosError::Missing(err)) => {
+                Err(LoroError::NotFoundError(err.to_string().into_boxed_str()))
+            }
+        }
     }
 
     /// Get position in a seq container
@@ -2763,9 +3750,15 @@ impl LoroDoc {
         &self,
         pos: &Cursor,
         ret_event_index: bool,
-    ) -> Result<PosQueryResult, CannotFindRelativePosition> {
+    ) -> Result<PosQueryResult, QueryPosError> {
+        // Public construction and Serde can bypass Cursor::decode. Reject invalid
+        // ids before taking document locks or tracing their history in the DAG.
+        if pos.id.is_some_and(|id| id.counter < 0) {
+            return Err(CannotFindRelativePosition::IdNotFound.into());
+        }
+
         if !self.has_container(&pos.container) {
-            return Err(CannotFindRelativePosition::IdNotFound);
+            return Err(CannotFindRelativePosition::IdNotFound.into());
         }
 
         // Cursors can only point into sequence containers
@@ -2773,7 +3766,7 @@ impl LoroDoc {
             pos.container.container_type(),
             ContainerType::Text | ContainerType::List | ContainerType::MovableList
         ) {
-            return Err(CannotFindRelativePosition::IdNotFound);
+            return Err(CannotFindRelativePosition::IdNotFound.into());
         }
 
         let mut state = self.state.lock();
@@ -2806,34 +3799,34 @@ impl LoroDoc {
                     if oplog.arena.id_to_idx(&pos.container).is_none() {
                         let mut s = self.state.lock();
                         if !s.does_container_exist(&pos.container) {
-                            return Err(CannotFindRelativePosition::ContainerDeleted);
+                            return Err(CannotFindRelativePosition::ContainerDeleted.into());
                         }
                         s.ensure_container(&pos.container);
                         drop(s);
                     }
                     let idx = oplog.arena.id_to_idx(&pos.container).unwrap();
                     // We know where the target id is when we trace back to the delete_op_id.
-                    let Some(delete_op_id) = find_last_delete_op(&oplog, id, idx) else {
+                    let Some(delete_op_id) = find_last_delete_op(&oplog, id, idx)? else {
                         if oplog.shallow_since_vv().includes_id(id) {
-                            return Err(CannotFindRelativePosition::HistoryCleared);
+                            return Err(CannotFindRelativePosition::HistoryCleared.into());
                         }
 
                         tracing::error!("Cannot find id {}", id);
-                        return Err(CannotFindRelativePosition::IdNotFound);
+                        return Err(CannotFindRelativePosition::IdNotFound.into());
                     };
                     // Should use persist mode so that it will force all the diff calculators to use the `checkout` mode
                     let mut diff_calc = DiffCalculator::new(true);
                     let before_frontiers: Frontiers = oplog.dag.find_deps_of_id(delete_op_id);
-                    let before = &oplog.dag.frontiers_to_vv(&before_frontiers).unwrap();
+                    let before = frontiers_to_vv_or_not_found(&oplog, &before_frontiers)?;
                     // TODO: PERF: it doesn't need to calc the effects here
-                    diff_calc.calc_diff_internal(
+                    diff_calc.try_calc_diff_internal(
                         &oplog,
-                        before,
+                        &before,
                         &before_frontiers,
                         oplog.vv(),
                         oplog.frontiers(),
                         Some(&|target| idx == target),
-                    );
+                    )?;
                     // TODO: remove depth info
                     let depth = self.arena.get_depth(idx);
                     let (_, diff_calc) = &mut diff_calc.get_or_create_calc(idx, depth);
@@ -3036,6 +4029,21 @@ impl LoroDoc {
         })
     }
 
+    /// Export received remote changes waiting for causal dependencies, excluding
+    /// local uncommitted operations. Returns `None` when nothing remains pending.
+    /// This method does not commit, consume pending, emit events, or advance the
+    /// applied version/frontiers. Ordinary snapshot/update exports omit pending.
+    ///
+    /// Capture snapshot and sidecar without concurrent document mutations/imports
+    /// and persist them as one consistent checkpoint. `None` in a new checkpoint
+    /// must clear its old sidecar; errors must not be treated as `None`. Restore
+    /// snapshot then sidecar with ordinary `import`; actual missing dependencies
+    /// must still arrive. This method cannot supply never-received predecessors
+    /// and does not define cursor advancement or whether the document is synced.
+    pub fn export_pending_updates(&self) -> Result<Option<Vec<u8>>, LoroEncodeError> {
+        encoding::export_pending_updates(&self.oplog.lock())
+    }
+
     /// The doc only contains the history since the shallow history start version vector.
     ///
     /// This is empty if the doc is not shallow.
@@ -3066,9 +4074,36 @@ impl LoroDoc {
         }
     }
 
+    /// [`Self::try_find_id_spans_between`] for a caller that cannot handle an error.
+    ///
+    /// # Panics
+    ///
+    /// Where that method returns an error, once no lock is held, so the doc stays usable.
     #[inline]
     pub fn find_id_spans_between(&self, from: &Frontiers, to: &Frontiers) -> VersionVectorDiff {
-        self.oplog().lock().dag.find_path(from, to)
+        self.try_find_id_spans_between(from, to)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Finds operation spans between versions, reporting unreadable history.
+    pub fn try_find_id_spans_between(
+        &self,
+        from: &Frontiers,
+        to: &Frontiers,
+    ) -> LoroResult<VersionVectorDiff> {
+        let oplog = self.oplog.lock();
+        oplog.check_history_parsable()?;
+        for id in from.iter().chain(to.iter()) {
+            if !oplog.vv().includes_id(id) {
+                return Err(LoroError::FrontiersNotFound(id));
+            }
+        }
+        if from != to
+            && (oplog.dag.is_before_shallow_root(from) || oplog.dag.is_before_shallow_root(to))
+        {
+            return Err(LoroError::SwitchToVersionBeforeShallowRoot);
+        }
+        oplog.dag.try_find_path(from, to)
     }
 
     /// Subscribe to the first commit from a peer. Operations performed on the `LoroDoc` within this callback
@@ -3116,7 +4151,10 @@ fn materialize_touched_roots(state: &mut DocState, calc: &DiffCalculator, arena:
     }
 }
 
-fn pending_root_containers_to_materialize(oplog: &OpLog, changes: &[Change]) -> Vec<ContainerID> {
+fn pending_root_containers_to_materialize(
+    oplog: &OpLog,
+    changes: &[Change],
+) -> LoroResult<Vec<ContainerID>> {
     let mut roots = FxHashSet::default();
     for change in changes {
         if change.ctr_end() <= oplog.vv().get(&change.id.peer).copied().unwrap_or(0) {
@@ -3126,7 +4164,7 @@ fn pending_root_containers_to_materialize(oplog: &OpLog, changes: &[Change]) -> 
         if oplog.dag.is_before_shallow_root(&change.deps)
             || oplog
                 .dag
-                .get_change_lamport_from_deps(&change.deps)
+                .try_get_change_lamport_from_deps(&change.deps)?
                 .is_some()
         {
             continue;
@@ -3151,7 +4189,25 @@ fn pending_root_containers_to_materialize(oplog: &OpLog, changes: &[Change]) -> 
         }
     }
 
-    roots.into_iter().collect()
+    Ok(roots.into_iter().collect())
+}
+
+/// Version vector of `frontiers`. `None` from the dag walk is a missing id, not
+/// an empty vector and not a panic.
+fn frontiers_to_vv_or_not_found(oplog: &OpLog, frontiers: &Frontiers) -> LoroResult<VersionVector> {
+    match oplog.dag.try_frontiers_to_vv(frontiers)? {
+        Some(vv) => Ok(vv),
+        None => {
+            for id in frontiers.iter() {
+                if oplog.dag.try_get(id)?.is_none() {
+                    return Err(LoroError::FrontiersNotFound(id));
+                }
+            }
+            Err(LoroError::NotFoundError(
+                format!("Cannot find the specified version {frontiers:?}").into_boxed_str(),
+            ))
+        }
+    }
 }
 
 /// Identify a causally closed update component that can be applied without replaying unrelated
@@ -3231,7 +4287,10 @@ fn isolated_scalar_root_batch(
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ChangeTravelError {
+    #[error(transparent)]
+    HistoryUnreadable(#[from] LoroError),
     #[error("Target id not found {0:?}")]
     TargetIdNotFound(ID),
     #[error("The shallow history of the doc doesn't include the target version")]
@@ -3269,43 +4328,49 @@ impl LoroDoc {
             }
         }
 
-        for id in ids {
-            let op_log = &self.oplog().lock();
-            if !op_log.vv().includes_id(*id) {
-                return Err(ChangeTravelError::TargetIdNotFound(*id));
-            }
-            if op_log.dag.shallow_since_vv().includes_id(*id) {
-                return Err(ChangeTravelError::TargetVersionNotIncluded);
-            }
-        }
-
-        let mut visited = FxHashSet::default();
-        let mut pending: BinaryHeap<PendingNode> = BinaryHeap::new();
-        for id in ids {
-            pending.push(PendingNode(ChangeMeta::from_change(
-                &self.oplog().lock().get_change_at(*id).unwrap(),
-            )));
-        }
-        while let Some(PendingNode(node)) = pending.pop() {
-            let deps = node.deps.clone();
-            if f(node).is_break() {
-                break;
+        let ans = (|| {
+            for id in ids {
+                let op_log = &self.oplog().lock();
+                op_log.check_history_parsable()?;
+                if !op_log.vv().includes_id(*id) {
+                    return Err(ChangeTravelError::TargetIdNotFound(*id));
+                }
+                if op_log.dag.shallow_since_vv().includes_id(*id) {
+                    return Err(ChangeTravelError::TargetVersionNotIncluded);
+                }
             }
 
-            for dep in deps.iter() {
-                let Some(dep_node) = self.oplog().lock().get_change_at(dep) else {
-                    continue;
-                };
-                if visited.contains(&dep_node.id) {
-                    continue;
+            let mut visited = FxHashSet::default();
+            let mut pending: BinaryHeap<PendingNode> = BinaryHeap::new();
+            for id in ids {
+                let change = self
+                    .oplog()
+                    .lock()
+                    .try_get_change_at(*id)?
+                    .ok_or(ChangeTravelError::TargetIdNotFound(*id))?;
+                pending.push(PendingNode(ChangeMeta::from_change(&change)));
+            }
+            while let Some(PendingNode(node)) = pending.pop() {
+                let deps = node.deps.clone();
+                if f(node).is_break() {
+                    break;
                 }
 
-                visited.insert(dep_node.id);
-                pending.push(PendingNode(ChangeMeta::from_change(&dep_node)));
-            }
-        }
+                for dep in deps.iter() {
+                    let Some(dep_node) = self.oplog().lock().try_get_change_at(dep)? else {
+                        continue;
+                    };
+                    if visited.contains(&dep_node.id) {
+                        continue;
+                    }
 
-        let ans = Ok(());
+                    visited.insert(dep_node.id);
+                    pending.push(PendingNode(ChangeMeta::from_change(&dep_node)));
+                }
+            }
+
+            Ok(())
+        })();
         self.renew_txn_if_auto_commit(options);
         ans
     }
@@ -3316,18 +4381,18 @@ impl LoroDoc {
             let len = i64::try_from(len).unwrap_or(i64::MAX);
             let start = i64::from(id.counter);
             let end = start.saturating_add(len);
-            if end <= 0 {
-                return set;
-            }
-
-            let start = start.max(0).min(i64::from(i32::MAX));
-            let end = end.max(0).min(i64::from(i32::MAX));
-            if start >= end {
-                return set;
-            }
 
             {
                 let oplog = self.oplog().lock();
+                // The part of the range this doc holds.
+                let first = oplog.shallow_since_vv().get(&id.peer).copied().unwrap_or(0);
+                let last = oplog.vv().get(&id.peer).copied().unwrap_or(0);
+                let start = start.max(i64::from(first));
+                let end = end.min(i64::from(last));
+                if start >= end {
+                    return set;
+                }
+
                 let span = IdSpan::new(id.peer, start as i32, end as i32);
                 for op in oplog.iter_ops(span) {
                     let id = oplog.arena.get_container_id(op.container()).unwrap();
@@ -3336,6 +4401,18 @@ impl LoroDoc {
             }
             set
         })
+    }
+
+    /// Gets modified container IDs, reporting unreadable history.
+    pub fn try_get_changed_containers_in(
+        &self,
+        id: ID,
+        len: usize,
+    ) -> LoroResult<FxHashSet<ContainerID>> {
+        self.oplog.lock().check_history_parsable()?;
+        let containers = self.get_changed_containers_in(id, len);
+        self.oplog.lock().check_history_parsable()?;
+        Ok(containers)
     }
 
     pub fn delete_root_container(&self, cid: ContainerID) {
@@ -3369,7 +4446,24 @@ impl LoroDoc {
     }
 }
 
-fn find_last_delete_op(oplog: &OpLog, id: ID, idx: ContainerIdx) -> Option<ID> {
+pub(crate) enum QueryPosError {
+    Missing(CannotFindRelativePosition),
+    History(LoroError),
+}
+
+impl From<LoroError> for QueryPosError {
+    fn from(err: LoroError) -> Self {
+        QueryPosError::History(err)
+    }
+}
+
+impl From<CannotFindRelativePosition> for QueryPosError {
+    fn from(err: CannotFindRelativePosition) -> Self {
+        QueryPosError::Missing(err)
+    }
+}
+
+fn find_last_delete_op(oplog: &OpLog, id: ID, idx: ContainerIdx) -> LoroResult<Option<ID>> {
     // Any delete op that covers `id` must have observed it, so its peer's counter
     // at delete time was > id.counter. start_vv (the vv at `id`) is therefore a
     // valid lower bound: changes at or before start_vv[peer] predate `id` and can
@@ -3380,10 +4474,10 @@ fn find_last_delete_op(oplog: &OpLog, id: ID, idx: ContainerIdx) -> Option<ID> {
     // ordering. op_lamport is the Lamport of the specific op within the change
     // (change.lamport + op offset), not just the change's starting Lamport, so
     // concurrent deletes with equal change Lamports are broken deterministically.
-    let start_vv = oplog
-        .dag
-        .frontiers_to_vv(&id.into())
-        .unwrap_or_else(|| oplog.shallow_since_vv().to_vv());
+    let start_vv = match oplog.dag.try_frontiers_to_vv(&id.into())? {
+        Some(vv) => vv,
+        None => oplog.shallow_since_vv().to_vv(),
+    };
 
     // (op_lamport, peer) gives a deterministic total order for concurrent deletes.
     // A single peer cannot produce two ops with the same lamport, so peer suffices
@@ -3410,7 +4504,10 @@ fn find_last_delete_op(oplog: &OpLog, id: ID, idx: ContainerIdx) -> Option<ID> {
         }
     }
 
-    best.map(|(_, op_id)| op_id)
+    // The legacy peer iterator records a bad block and skips it. A skipped
+    // block may hold the delete, so that is a decode error, not a missing id.
+    oplog.check_history_parsable()?;
+    Ok(best.map(|(_, op_id)| op_id))
 }
 
 /// Cleanup for the critical section of [`LoroDoc::import_batch`].
@@ -3433,8 +4530,36 @@ struct BatchImportGuard<'a> {
     /// we are detached. `_checkout_to_latest_without_commit` requires it to be held.
     txn: Option<LoroMutexGuard<'a, Option<Transaction>>>,
     options: Option<CommitOptions>,
+    /// A full snapshot initialized a previously empty document. On checkout
+    /// failure both its lazy state and its history must be reset, not just the
+    /// updates recorded in the suffix journal.
+    snapshot_checkpoint: Option<BatchSnapshotRollback>,
     #[cfg(debug_assertions)]
     finished: bool,
+}
+
+/// What [`LoroDoc::import_blobs_as_batch`] did.
+struct BatchRun {
+    /// `(index in the caller's input, what the import of that blob returned)`, in the
+    /// order the blobs were imported.
+    results: Vec<(usize, LoroResult<ImportStatus>)>,
+    /// Everything the blobs imported. Empty after a rollback.
+    success: VersionRange,
+    /// Everything the doc waits for when the batch ends.
+    pending: VersionRange,
+    /// The closing checkout failed and the whole batch was rolled back.
+    rollback_error: Option<LoroError>,
+}
+
+fn non_empty(range: VersionRange) -> Option<VersionRange> {
+    (!range.is_empty()).then_some(range)
+}
+
+struct BatchSnapshotRollback {
+    arena: SharedArenaRollback,
+    // Even an empty doc may expose empty containers acquired through getters.
+    empty_containers: Vec<ContainerID>,
+    pending: crate::oplog::PendingChanges,
 }
 
 /// Forward import diffs of movable lists take untouched element fields from
@@ -3448,32 +4573,33 @@ fn recalc_in_checkout_mode_if_needed(
     old_vv: &VersionVector,
     old_frontiers: &Frontiers,
     diff: Vec<crate::event::InternalContainerDiff>,
-) -> Vec<crate::event::InternalContainerDiff> {
+) -> LoroResult<Vec<crate::event::InternalContainerDiff>> {
     if !state.needs_checkout_diff(&diff) {
-        return diff;
+        return Ok(diff);
     }
 
-    DiffCalculator::new(true)
-        .calc_diff_internal(
+    Ok(DiffCalculator::new(true)
+        .try_calc_diff_internal(
             oplog,
             old_vv,
             old_frontiers,
             oplog.vv(),
             oplog.dag.get_frontiers(),
             None,
-        )
-        .0
+        )?
+        .0)
 }
 
 impl BatchImportGuard<'_> {
     /// Leave batch-import mode, reattach if the doc was attached, and renew the txn.
     ///
-    /// Returns the still-pending version range on success. If the accumulated changes
-    /// cannot be applied to `DocState` (malformed remote ops reach state validation
-    /// only here, because the blobs were imported while detached), the whole batch is
-    /// rolled back out of the `OpLog` so the document stays attached and unchanged,
-    /// and the state-apply error is returned.
-    fn finish(&mut self) -> LoroResult<VersionRange> {
+    /// If the accumulated changes cannot be applied to `DocState` (malformed remote ops
+    /// reach state validation only here, because the blobs were imported while
+    /// detached), the whole batch is rolled back out of the `OpLog` so the document
+    /// stays attached and unchanged, and the state-apply error is returned. The range
+    /// is what the doc still holds as pending afterwards: after a rollback, what was
+    /// parked before the batch.
+    fn finish(&mut self) -> (Option<LoroError>, VersionRange) {
         #[cfg(debug_assertions)]
         {
             self.finished = true;
@@ -3482,11 +4608,7 @@ impl BatchImportGuard<'_> {
         let txn = self.txn.take().expect("finish called twice");
         let options = self.options.take();
 
-        let pending = {
-            let mut oplog = doc.oplog.lock();
-            oplog.batch_importing = false;
-            oplog.pending_changes.version_range()
-        };
+        doc.oplog.lock().batch_importing = false;
 
         // The txn guard must stay held across the checkout, and the renew below must
         // reuse it: dropping it first and re-locking would panic when this runs after
@@ -3495,18 +4617,29 @@ impl BatchImportGuard<'_> {
         let mut checkout = Ok(());
         if self.was_attached {
             // The blobs were imported while detached inside this scope, so their
-            // movable-list element references are validated here, once per batch.
-            let validation = doc
-                .oplog
-                .lock()
-                .validate_movable_list_elem_refs_in_import_scope();
+            // op references (movable-list elements, style end anchors) are validated
+            // here, once per batch.
+            let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
             checkout = validation.and_then(|()| doc._checkout_to_latest_without_commit(true));
             if let Err(e) = &checkout {
-                // `DocState::apply_diff` validates before mutating, so the state is
-                // still at its pre-batch version; undoing the batch in the `OpLog`
-                // makes the two agree again, which is what lets the doc stay attached.
+                // Validation precedes mutation: state is still at its pre-batch
+                // version, or at the bootstrapped snapshot. Restore the matching
+                // baseline in both state and history before leaving attached.
                 tracing::warn!("import_batch cannot reattach, rolling the batch back: {e}");
-                doc.oplog.lock().rollback_import(&mut doc.state.lock());
+                let mut oplog = doc.oplog.lock();
+                let mut state = doc.state.lock();
+                if let Some(checkpoint) = self.snapshot_checkpoint.take() {
+                    state.reset_to_empty_for_failed_snapshot_import();
+                    oplog.reset_to_empty_for_failed_snapshot_import(checkpoint.arena, &mut state);
+                    oplog.pending_changes = checkpoint.pending;
+                    for id in checkpoint.empty_containers {
+                        state.ensure_container(&id);
+                    }
+                } else {
+                    oplog.rollback_import(&mut state);
+                }
+                drop(state);
+                drop(oplog);
                 // The shared diff calculator cached ranges against the rolled-back
                 // history; drop that cache instead of reusing stale entries.
                 *doc.diff_calculator.lock() = DiffCalculator::new(true);
@@ -3516,8 +4649,9 @@ impl BatchImportGuard<'_> {
             }
         }
 
+        let pending = doc.oplog.lock().pending_changes.version_range();
         doc._renew_txn_if_auto_commit_with_guard(options, txn);
-        checkout.map(|()| pending)
+        (checkout.err(), pending)
     }
 }
 
@@ -3747,7 +4881,9 @@ mod test {
         list.insert_with_txn(&mut txn, 1, "tail".into()).unwrap();
         txn.commit().unwrap();
 
-        let json = doc.export_json_updates(&Default::default(), &doc.oplog_vv(), false);
+        let json = doc
+            .export_json_updates(&Default::default(), &doc.oplog_vv(), false)
+            .unwrap();
         assert_eq!(json.changes.len(), 1);
         assert_eq!(json.changes[0].ops.len(), 4);
         (doc, json)
@@ -3849,7 +4985,9 @@ mod test {
     #[test]
     fn failed_import_json_updates_rolls_back_complex_empty_doc() {
         let src = make_json_import_stress_doc(11);
-        let json = src.export_json_updates(&Default::default(), &src.oplog_vv(), false);
+        let json = src
+            .export_json_updates(&Default::default(), &src.oplog_vv(), false)
+            .unwrap();
 
         let dst = LoroDoc::new();
         let vv_before_import = dst.oplog_vv();
@@ -3886,7 +5024,9 @@ mod test {
         tree.get_meta(root).unwrap().insert("name", "root").unwrap();
 
         let first_vv = src.oplog_vv();
-        let first_json = src.export_json_updates(&Default::default(), &first_vv, false);
+        let first_json = src
+            .export_json_updates(&Default::default(), &first_vv, false)
+            .unwrap();
 
         let mut text_pos = text.len_unicode();
         for i in 0..64 {
@@ -3905,7 +5045,9 @@ mod test {
             .insert("name", "child")
             .unwrap();
 
-        let second_json = src.export_json_updates(&first_vv, &src.oplog_vv(), false);
+        let second_json = src
+            .export_json_updates(&first_vv, &src.oplog_vv(), false)
+            .unwrap();
 
         let dst = LoroDoc::new();
         dst.import_json_updates(first_json).unwrap();
@@ -3941,12 +5083,16 @@ mod test {
 
         let last_op_counter = good_json.changes[0].ops.last().unwrap().counter;
         let prefix_vv = VersionVector::from_iter([(peer, last_op_counter)]);
-        let prefix_json = src.export_json_updates(&Default::default(), &prefix_vv, false);
+        let prefix_json = src
+            .export_json_updates(&Default::default(), &prefix_vv, false)
+            .unwrap();
         assert_eq!(
             prefix_json.changes[0].ops.len(),
             good_json.changes[0].ops.len() - 1
         );
-        let good_suffix_json = src.export_json_updates(&prefix_vv, &src.oplog_vv(), false);
+        let good_suffix_json = src
+            .export_json_updates(&prefix_vv, &src.oplog_vv(), false)
+            .unwrap();
         assert_eq!(good_suffix_json.changes[0].ops.len(), 1);
         let mut bad_suffix_json = good_suffix_json.clone();
         move_last_list_insert_far_out_of_bounds(&mut bad_suffix_json);

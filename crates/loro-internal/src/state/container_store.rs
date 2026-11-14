@@ -129,6 +129,14 @@ impl ContainerStore {
         self.store.can_import_snapshot()
     }
 
+    pub(crate) fn set_decoded_value_cache_limit(&mut self, limit: usize) {
+        self.conf.set_decoded_value_cache_limit(limit);
+        self.store.trim_value_cache();
+        if let Some(root) = &self.shallow_root_store {
+            root.store.lock().trim_value_cache();
+        }
+    }
+
     pub fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
         self.store
             .get_mut(idx)
@@ -149,6 +157,11 @@ impl ContainerStore {
     pub fn get_value(&mut self, idx: ContainerIdx) -> Option<LoroValue> {
         self.store
             .with_container_for_read(idx, |c| c.get_value(idx, ctx!(self)))
+    }
+
+    /// Query only already resident map metadata, without decoding or retaining a value.
+    pub(crate) fn resident_map_is_empty(&self, idx: ContainerIdx) -> Option<bool> {
+        self.store.resident_map_is_empty(idx)
     }
 
     pub(crate) fn get_value_ephemeral(&mut self, idx: ContainerIdx) -> Option<LoroValue> {
@@ -451,8 +464,8 @@ impl ContainerStore {
 mod test {
     use super::*;
     use crate::{
-        cursor::PosType, handler::HandlerTrait, state::TreeParentId, ContainerType, ListHandler,
-        LoroDoc, MapHandler, MovableListHandler,
+        configure::DEFAULT_DECODED_VALUE_CACHE_LIMIT, cursor::PosType, handler::HandlerTrait,
+        state::TreeParentId, ContainerType, ListHandler, LoroDoc, MapHandler, MovableListHandler,
     };
 
     fn decode_container_store(bytes: Bytes) -> ContainerStore {
@@ -531,7 +544,7 @@ mod test {
         // The cache is bounded (loro-dev/loro#1092): reading more containers
         // than the bound evicts older cached values, and re-reading an evicted
         // container transparently re-decodes it from the KV store.
-        let n = inner_store::MAX_CACHED_CONTAINER_VALUES * 2;
+        let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 2;
         let source = doc_with_many_child_maps(n);
         let bytes = export_container_store(&source);
         let mut store = decode_container_store(bytes);
@@ -547,7 +560,7 @@ mod test {
         }
 
         assert!(
-            store.store.cached_value_count_for_test() <= inner_store::MAX_CACHED_CONTAINER_VALUES,
+            store.store.cached_value_count_for_test() <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
             "cached decoded values must stay bounded, got {}",
             store.store.cached_value_count_for_test()
         );
@@ -590,6 +603,284 @@ mod test {
         assert_eq!(parent, None);
         assert_eq!(value.as_map().map(|map| map.len()), Some(2));
         assert!(!store.store.has_cached_value_for_test(map_idx));
+    }
+
+    #[test]
+    fn root_map_emptiness_tracks_live_entries_not_retained_tombstones() {
+        let doc = LoroDoc::new_auto_commit();
+        let map = doc.get_map("map");
+        let map_id = ContainerID::new_root("map", ContainerType::Map);
+        let check = |expected| {
+            let mut state = doc.app_state().lock();
+            let idx = state.store.arena.register_container(&map_id);
+            assert_eq!(state.root_container_is_empty(idx), expected);
+        };
+
+        map.insert("first", 1).unwrap();
+        map.insert("second", 2).unwrap();
+        check(false);
+        map.delete("first").unwrap();
+        check(false);
+        map.delete("second").unwrap();
+        check(true);
+        map.insert("first", 3).unwrap();
+        check(false);
+    }
+
+    #[test]
+    fn root_map_emptiness_preserves_cold_and_cached_lazy_ownership() {
+        let source = init_doc();
+        let snapshot = source
+            .export(crate::encoding::ExportMode::Snapshot)
+            .unwrap();
+        let imported = LoroDoc::new();
+        imported.import(&snapshot).unwrap();
+        let map_id = ContainerID::new_root("map", ContainerType::Map);
+        {
+            let mut state = imported.app_state().lock();
+            let idx = state.store.arena.register_container(&map_id);
+            assert!(!state.store.store.has_cached_value_for_test(idx));
+            assert!(!state.root_container_is_empty(idx));
+            assert!(!state.store.store.has_cached_value_for_test(idx));
+        }
+
+        // A real key read establishes the ordinary bounded lazy cache, without
+        // constructing the full map value. Root selection must keep that state.
+        assert_eq!(imported.get_map("map").get("key"), Some("value".into()));
+        {
+            let mut state = imported.app_state().lock();
+            let idx = state.store.arena.register_container(&map_id);
+            let count = state.store.store.cached_value_count_for_test();
+            assert!(state.store.store.has_cached_value_for_test(idx));
+            assert!(!state.store.store.has_materialized_map_value_for_test(idx));
+            for _ in 0..32 {
+                assert!(!state.root_container_is_empty(idx));
+            }
+            assert_eq!(state.store.store.cached_value_count_for_test(), count);
+            assert!(!state.store.store.has_materialized_map_value_for_test(idx));
+
+            // If an ordinary value read already materialized it, keep it so.
+            assert_eq!(
+                state.store.get_value(idx).unwrap().as_map().unwrap().len(),
+                2
+            );
+            assert!(state.store.store.has_materialized_map_value_for_test(idx));
+            assert!(!state.root_container_is_empty(idx));
+            assert!(state.store.store.has_materialized_map_value_for_test(idx));
+
+            let text_idx = state
+                .store
+                .arena
+                .register_container(&ContainerID::new_root("text", ContainerType::Text));
+            assert!(!state.root_container_is_empty(text_idx));
+        }
+    }
+
+    #[test]
+    fn cached_empty_root_map_keeps_same_name_nonempty_text_preferred() {
+        let source = LoroDoc::new_auto_commit();
+        let map = source.get_map("shared");
+        map.insert("gone", 1).unwrap();
+        map.delete("gone").unwrap();
+        source
+            .get_text("shared")
+            .insert(0, "live", PosType::Unicode)
+            .unwrap();
+        let snapshot = source
+            .export(crate::encoding::ExportMode::Snapshot)
+            .unwrap();
+        let imported = LoroDoc::new();
+        imported.import(&snapshot).unwrap();
+
+        // Decode the empty/tombstone-only map through its ordinary key API.
+        assert_eq!(imported.get_map("shared").get("gone"), None);
+        let map_id = ContainerID::new_root("shared", ContainerType::Map);
+        let text_id = ContainerID::new_root("shared", ContainerType::Text);
+        let mut state = imported.app_state().lock();
+        let map_idx = state.store.arena.register_container(&map_id);
+        let text_idx = state.store.arena.register_container(&text_id);
+        let count = state.store.store.cached_value_count_for_test();
+        assert!(state.store.store.has_cached_value_for_test(map_idx));
+        assert!(!state
+            .store
+            .store
+            .has_materialized_map_value_for_test(map_idx));
+        for _ in 0..32 {
+            assert!(state.root_container_is_empty(map_idx));
+            assert!(!state.root_container_is_empty(text_idx));
+            assert_eq!(
+                state.preferred_root_container_idx_by_key(&"shared".into()),
+                Some(text_idx)
+            );
+            assert_eq!(
+                state.get_value_by_path(&[crate::event::Index::Key("shared".into())]),
+                Some(LoroValue::Container(text_id.clone()))
+            );
+            let roots = state.preferred_root_containers();
+            assert!(roots.contains(&text_idx));
+            assert!(!roots.contains(&map_idx));
+        }
+        assert_eq!(state.store.store.cached_value_count_for_test(), count);
+        assert!(!state
+            .store
+            .store
+            .has_materialized_map_value_for_test(map_idx));
+    }
+
+    #[test]
+    fn root_map_emptiness_survives_zero_cache_and_limit_transitions() {
+        let source = LoroDoc::new_auto_commit();
+        source.get_map("live").insert("keep", 17).unwrap();
+        let empty = source.get_map("shared");
+        empty.insert("gone", 1).unwrap();
+        empty.delete("gone").unwrap();
+        source
+            .get_text("shared")
+            .insert(0, "present", PosType::Unicode)
+            .unwrap();
+        source.get_map("edited").insert("seed", 9).unwrap();
+        let snapshot = source
+            .export(crate::encoding::ExportMode::Snapshot)
+            .unwrap();
+        let imported = LoroDoc::new_auto_commit();
+        imported.set_decoded_value_cache_limit(8);
+        imported.import(&snapshot).unwrap();
+
+        let live_id = ContainerID::new_root("live", ContainerType::Map);
+        let empty_id = ContainerID::new_root("shared", ContainerType::Map);
+        let text_id = ContainerID::new_root("shared", ContainerType::Text);
+        let edited_id = ContainerID::new_root("edited", ContainerType::Map);
+        let (live_idx, empty_idx, text_idx, edited_idx) = {
+            let state = imported.app_state().lock();
+            (
+                state.store.arena.register_container(&live_id),
+                state.store.arena.register_container(&empty_id),
+                state.store.arena.register_container(&text_id),
+                state.store.arena.register_container(&edited_id),
+            )
+        };
+        let check_roots = |state: &mut crate::state::DocState| {
+            for _ in 0..8 {
+                assert!(!state.root_container_is_empty(live_idx));
+                assert!(state.root_container_is_empty(empty_idx));
+                assert!(!state.root_container_is_empty(text_idx));
+                assert!(!state.root_container_is_empty(edited_idx));
+                assert_eq!(
+                    state.preferred_root_container_idx_by_key(&"shared".into()),
+                    Some(text_idx)
+                );
+                assert_eq!(
+                    state.get_value_by_path(&[crate::event::Index::Key("shared".into())]),
+                    Some(LoroValue::Container(text_id.clone()))
+                );
+                let roots = state.preferred_root_containers();
+                assert!(roots.contains(&live_idx));
+                assert!(roots.contains(&edited_idx));
+                assert!(roots.contains(&text_idx));
+                assert!(!roots.contains(&empty_idx));
+            }
+        };
+
+        // Establish ordinary decoded lazy values before lowering the limit.
+        assert_eq!(imported.get_map("live").get("keep"), Some(17.into()));
+        assert_eq!(imported.get_map("shared").get("gone"), None);
+        assert_eq!(imported.get_map("edited").get("seed"), Some(9.into()));
+        {
+            let mut state = imported.app_state().lock();
+            assert_eq!(state.store.store.cached_value_count_for_test(), 3);
+            for idx in [live_idx, empty_idx, edited_idx] {
+                assert!(state.store.store.has_cached_value_for_test(idx));
+                assert!(!state.store.store.has_materialized_map_value_for_test(idx));
+            }
+            check_roots(&mut state);
+            assert_eq!(state.store.store.cached_value_count_for_test(), 3);
+            for idx in [live_idx, empty_idx, edited_idx] {
+                assert!(!state.store.store.has_materialized_map_value_for_test(idx));
+            }
+        }
+
+        // Use the real setter: zero immediately trims flushed lazy wrappers.
+        // Root probes must use their cold path without recreating a cache entry.
+        imported.set_decoded_value_cache_limit(0);
+        {
+            let mut state = imported.app_state().lock();
+            assert_eq!(state.store.store.cached_value_count_for_test(), 0);
+            for idx in [live_idx, empty_idx, edited_idx] {
+                assert!(!state.store.store.has_cached_value_for_test(idx));
+            }
+            check_roots(&mut state);
+            assert_eq!(state.store.store.cached_value_count_for_test(), 0);
+            for idx in [live_idx, empty_idx, edited_idx] {
+                assert!(!state.store.store.has_cached_value_for_test(idx));
+                assert!(!state.store.store.has_materialized_map_value_for_test(idx));
+            }
+        }
+
+        // A successful ordinary key read at zero may be immediately evicted.
+        assert_eq!(imported.get_map("live").get("keep"), Some(17.into()));
+        assert_eq!(imported.get_map("shared").get("gone"), None);
+        assert_eq!(imported.get_map("edited").get("seed"), Some(9.into()));
+        {
+            let mut state = imported.app_state().lock();
+            check_roots(&mut state);
+            assert_eq!(state.store.store.cached_value_count_for_test(), 0);
+            for idx in [live_idx, empty_idx, edited_idx] {
+                assert!(!state.store.store.has_cached_value_for_test(idx));
+            }
+        }
+
+        // Dirty full state is outside the evictable-value budget. It must stay
+        // visible at zero, including deletion of the original snapshot value.
+        let edited = imported.get_map("edited");
+        edited.insert("local", 23).unwrap();
+        edited.delete("seed").unwrap();
+        assert_eq!(edited.get("local"), Some(23.into()));
+        assert_eq!(edited.get("seed"), None);
+        {
+            let mut state = imported.app_state().lock();
+            assert!(state.store.store.has_cached_value_for_test(edited_idx));
+            assert_eq!(state.store.store.cached_value_count_for_test(), 0);
+            check_roots(&mut state);
+            assert!(state.store.store.has_cached_value_for_test(edited_idx));
+            assert!(!state.store.store.has_cached_value_for_test(live_idx));
+            assert!(!state.store.store.has_cached_value_for_test(empty_idx));
+            assert_eq!(state.store.store.cached_value_count_for_test(), 0);
+        }
+
+        // Re-enable caching and repeat normal key reads and root selection.
+        imported.set_decoded_value_cache_limit(8);
+        assert_eq!(imported.get_map("live").get("keep"), Some(17.into()));
+        assert_eq!(imported.get_map("shared").get("gone"), None);
+        assert_eq!(edited.get("local"), Some(23.into()));
+        {
+            let mut state = imported.app_state().lock();
+            assert_eq!(state.store.store.cached_value_count_for_test(), 2);
+            for idx in [live_idx, empty_idx] {
+                assert!(state.store.store.has_cached_value_for_test(idx));
+                assert!(!state.store.store.has_materialized_map_value_for_test(idx));
+            }
+            check_roots(&mut state);
+            assert_eq!(state.store.store.cached_value_count_for_test(), 2);
+            for idx in [live_idx, empty_idx] {
+                assert!(!state.store.store.has_materialized_map_value_for_test(idx));
+            }
+        }
+
+        // Full usable snapshot restoration is an output check after the cache
+        // assertions, because export/deep reads can change state residency.
+        let restored = LoroDoc::new();
+        restored
+            .import(
+                &imported
+                    .export(crate::encoding::ExportMode::Snapshot)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(restored.get_map("live").get("keep"), Some(17.into()));
+        assert_eq!(restored.get_map("shared").get("gone"), None);
+        assert_eq!(restored.get_map("edited").get("local"), Some(23.into()));
+        assert_eq!(restored.get_map("edited").get("seed"), None);
+        assert_eq!(restored.get_deep_value(), imported.get_deep_value());
     }
 
     #[test]
@@ -847,11 +1138,118 @@ mod test {
         doc
     }
 
+    /// Count the actual lazy-value misses before each handler read, rather than
+    /// relying on timings. A full walk above the limit otherwise decodes every
+    /// child again on the next walk (loro-dev/loro#1191).
+    fn walk_child_maps_and_count_decodes(doc: &LoroDoc, n: usize) -> usize {
+        let list = doc.get_list("list");
+        let mut decodes = 0;
+        for i in 0..n {
+            let id = list.get(i).unwrap().as_container().unwrap().clone();
+            let idx = doc.arena().register_container(&id);
+            if !doc
+                .app_state()
+                .lock()
+                .store
+                .store
+                .has_cached_value_for_test(idx)
+            {
+                decodes += 1;
+            }
+            assert_eq!(doc.get_map(id).get("key"), Some((i as i64).into()));
+        }
+        decodes
+    }
+
+    fn cached_value_count(doc: &LoroDoc) -> usize {
+        doc.app_state()
+            .lock()
+            .store
+            .store
+            .cached_value_count_for_test()
+    }
+
+    #[test]
+    fn repeated_handle_walks_respect_decoded_value_cache_limit() {
+        // Exercise the production-sized budget even in the unit-test build.
+        let limit = 2048;
+        for n in [limit / 2, limit * 2] {
+            let source = doc_with_many_child_maps(n);
+            let snapshot = source
+                .export(crate::encoding::ExportMode::Snapshot)
+                .unwrap();
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_decoded_value_cache_limit(limit);
+            doc.import(&snapshot).unwrap();
+
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), n);
+            let warm_decodes = if n > limit { n } else { 0 };
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), warm_decodes);
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), warm_decodes);
+
+            // Include the root list in the budget. After one warm-up walk, no
+            // child needs decoding, even when the document exceeds the default.
+            doc.set_decoded_value_cache_limit(n + 1);
+            walk_child_maps_and_count_decodes(&doc, n);
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), 0);
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), 0);
+
+            // A short window is enough to check tiny limits; repeatedly
+            // decoding the large root list is deliberately expensive at zero.
+            let n = n.min(32);
+            doc.set_decoded_value_cache_limit(1);
+            assert!(cached_value_count(&doc) <= 1);
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), n);
+            assert!(cached_value_count(&doc) <= 1);
+
+            doc.set_decoded_value_cache_limit(0);
+            assert_eq!(cached_value_count(&doc), 0);
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), n);
+            assert_eq!(walk_child_maps_and_count_decodes(&doc, n), n);
+            assert_eq!(cached_value_count(&doc), 0);
+        }
+    }
+
+    #[test]
+    fn lowering_decoded_value_cache_limit_preserves_local_edits() {
+        let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 2;
+        let source = doc_with_many_child_maps(n);
+        let snapshot = source
+            .export(crate::encoding::ExportMode::Snapshot)
+            .unwrap();
+        let doc = LoroDoc::new_auto_commit();
+        // Setting the limit before import must also work.
+        doc.set_decoded_value_cache_limit(n + 1);
+        doc.import(&snapshot).unwrap();
+        walk_child_maps_and_count_decodes(&doc, n);
+
+        let id = doc
+            .get_list("list")
+            .get(0)
+            .unwrap()
+            .as_container()
+            .unwrap()
+            .clone();
+        let first = doc.get_map(id);
+        first.insert("edited", true).unwrap();
+        // This also exercises the stale queue entry left by lazy -> State.
+        doc.set_decoded_value_cache_limit(0);
+        assert_eq!(cached_value_count(&doc), 0);
+        assert_eq!(first.get("edited"), Some(true.into()));
+        walk_child_maps_and_count_decodes(&doc, n);
+
+        let restored = LoroDoc::new();
+        restored
+            .import(&doc.export(crate::encoding::ExportMode::Snapshot).unwrap())
+            .unwrap();
+        assert_eq!(restored.get_deep_value(), doc.get_deep_value());
+    }
+
     /// Regression test for loro-dev/loro#1092: walking an imported document
     /// container by container must not pin every decoded value in memory.
     #[test]
     fn handle_reads_bound_cached_container_values() {
-        let n = inner_store::MAX_CACHED_CONTAINER_VALUES * 4;
+        let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 4;
         let source = doc_with_many_child_maps(n);
         let bytes = export_container_store(&source);
         let mut store = decode_container_store(bytes);
@@ -868,7 +1266,7 @@ mod test {
         }
 
         assert!(
-            store.store.cached_value_count_for_test() <= inner_store::MAX_CACHED_CONTAINER_VALUES,
+            store.store.cached_value_count_for_test() <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
             "cached decoded values must stay bounded, got {}",
             store.store.cached_value_count_for_test()
         );
@@ -878,7 +1276,7 @@ mod test {
     /// eviction must return and preserve the correct values.
     #[test]
     fn evicted_containers_stay_readable_and_editable() {
-        let n = inner_store::MAX_CACHED_CONTAINER_VALUES * 4;
+        let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 4;
         let source = doc_with_many_child_maps(n);
         let snapshot = source
             .export(crate::encoding::ExportMode::Snapshot)
@@ -923,7 +1321,7 @@ mod test {
     /// evicted entries must still be re-created from the KV store there.
     #[test]
     fn evicted_entries_stay_readable_when_all_loaded() {
-        let n = inner_store::MAX_CACHED_CONTAINER_VALUES * 4;
+        let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 4;
         let source = doc_with_many_child_maps(n);
         let bytes = export_container_store(&source);
         let mut store = decode_container_store(bytes);
@@ -941,7 +1339,7 @@ mod test {
         }
 
         assert!(
-            store.store.cached_value_count_for_test() <= inner_store::MAX_CACHED_CONTAINER_VALUES,
+            store.store.cached_value_count_for_test() <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
             "cached decoded values must stay bounded, got {}",
             store.store.cached_value_count_for_test()
         );
@@ -967,7 +1365,7 @@ mod test {
     /// mutate, and snapshot round-trip.
     #[test]
     fn evicted_mergeable_child_and_tree_meta_survive_round_trip() {
-        let filler = inner_store::MAX_CACHED_CONTAINER_VALUES * 2;
+        let filler = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 2;
         let source = LoroDoc::new_auto_commit();
         source
             .get_map("state")
@@ -1011,7 +1409,7 @@ mod test {
             let mut state = doc.app_state().lock();
             assert!(
                 state.store.store.cached_value_count_for_test()
-                    <= inner_store::MAX_CACHED_CONTAINER_VALUES,
+                    <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
                 "the walk must have evicted cached values, got {}",
                 state.store.store.cached_value_count_for_test()
             );
@@ -1054,7 +1452,7 @@ mod test {
     /// wedging the queue.
     #[test]
     fn stale_queue_entry_after_lazy_to_state_conversion() {
-        let n = inner_store::MAX_CACHED_CONTAINER_VALUES * 2;
+        let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 2;
         let source = doc_with_many_child_maps(n);
         let snapshot = source
             .export(crate::encoding::ExportMode::Snapshot)
@@ -1079,7 +1477,7 @@ mod test {
             let mut state = doc.app_state().lock();
             assert!(
                 state.store.store.cached_value_count_for_test()
-                    <= inner_store::MAX_CACHED_CONTAINER_VALUES,
+                    <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
                 "cached decoded values must stay bounded, got {}",
                 state.store.store.cached_value_count_for_test()
             );

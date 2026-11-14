@@ -1,6 +1,6 @@
 [package]
 name = "loro"
-version = "1.16.2"
+version = "1.18.0"
 edition = "2021"
 license = "MIT"
 documentation = "https://docs.rs/loro/"
@@ -14,18 +14,20 @@ keywords = ["crdt", "local-first"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-loro-internal = { path = "../loro-internal", version = "1.16.2" }
-loro-common = { path = "../loro-common", version = "1.16.0", features = [
+bytes = { workspace = true }
+loro-internal = { path = "../loro-internal", version = "1.18.0" }
+loro-common = { path = "../loro-common", version = "1.17.0", features = [
     "serde_json",
 ] }
-loro-kv-store = { path = "../kv-store", version = "1.16.0" }
+loro-kv-store = { path = "../kv-store", version = "1.17.0" }
 delta = { path = "../delta", package = "loro-delta", version = "1.13.0" }
-generic-btree = { version = "^0.10.7" }
+generic-btree = { path = "../generic-btree", version = "^0.10.7" }
 enum-as-inner = { workspace = true }
 tracing = { workspace = true }
 rustc-hash = { workspace = true }
 
 [dev-dependencies]
+xxhash-rust = { workspace = true }
 serde_json = { version = "1.0.87", features = ["float_roundtrip"] }
 anyhow = "1.0.83"
 ctor = "0.2"
@@ -50,3 +52,11 @@ logging = ["loro-internal/logging"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[[example]]
+name = "jsonpath_reuse_bench"
+required-features = ["jsonpath"]
+
+[[example]]
+name = "jsonpath_allocation_bench"
+required-features = ["jsonpath"]

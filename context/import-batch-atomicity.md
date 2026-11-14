@@ -1,12 +1,28 @@
 # `import_batch` Atomicity and the Detached-Mode Invariant
 
-Verified against code 2026-08-09.
+Verified against code 2026-11-12.
 
-`LoroDoc::import_batch` (`crates/loro-internal/src/loro.rs`) does not import blobs the
-way `import` does. It stops the auto-commit txn, keeps the txn mutex for the whole
-critical section, force-detaches with `set_detached(true)`, feeds every blob into the
-`OpLog` only, and reattaches with a **single** `_checkout_to_latest_without_commit` at
-the end. That is why a batch of N blobs costs one state apply instead of N.
+`LoroDoc::import_batch` (`crates/loro-internal/src/loro.rs`) stops the auto-commit txn,
+keeps the txn mutex for the whole critical section, force-detaches with
+`set_detached(true)`, and reattaches with a **single**
+`_checkout_to_latest_without_commit` at the end. Usually every blob updates only the
+`OpLog`, so a batch of N blobs costs one state apply instead of N.
+
+For an attached document with no applied history and snapshot-compatible state,
+the first full or shallow snapshot after mode sorting uses the same
+`init_snapshot_preserving_pending` bootstrap as standalone `import`
+(loro-dev/loro#1193, #1215). A full snapshot's state stays lazy; only unlocked pending
+changes and following updates need checkout. Shallow snapshots load their root and
+optional overlay, replaying the retained tail when the overlay is omitted. The
+bootstrap temporarily removes pre-existing pending changes and re-imports their
+original claimed spans after initialization; invalid/pruned dependencies reject the
+blob and restore its original pending set. Non-empty state/history and explicitly
+detached documents keep the ordinary path. The snapshot installs a new DAG, so the suffix rollback journal
+begins **after** snapshot decoding. `BatchImportGuard::snapshot_checkpoint` keeps the
+pre-snapshot arena checkpoint and original pending claims: if the closing
+validation/checkout fails, the guard resets both state and history to empty,
+including the snapshot, restores the pending set, and clears the diff calculator. Container indices remain valid for existing handles. Snapshot events
+stay queued until the closing checkout succeeds; per-blob imports do not emit them.
 
 ## The invariant
 
@@ -27,10 +43,11 @@ Two exits used to break it, both fixed in `BatchImportGuard`:
 
 ## Why a batch-wide rollback scope
 
-`DocState` is untouched while the batch runs, so if the closing checkout fails the state
-is still at its pre-batch version and the `OpLog` is the only thing that moved. Undoing
-the `OpLog` therefore makes the two agree again, which is what lets the doc stay
-attached. `import_batch` opens `OpLog::begin_import_rollback` before the loop and
+Outside the snapshot bootstrap above, `DocState` is untouched while the batch runs,
+so if the closing checkout fails the state is still at its pre-batch version and the
+`OpLog` is the only thing that moved. Undoing the `OpLog` therefore makes the two
+agree again, which is what lets the doc stay attached. `import_batch` opens
+`OpLog::begin_import_rollback` before importing the history-only blobs and
 `BatchImportGuard::finish` either commits it or rolls the whole batch back and returns
 the state-apply error. Before that checkout, `finish` also validates the movable-list element references
 of every blob in the batch ([movable-list-op-validation.md](movable-list-op-validation.md)).
@@ -95,12 +112,123 @@ regression on out-of-order batches, where every blob parks and is later unlocked
   does not re-scan the pending set the earlier blobs grew, once per blob. Doing it
   eagerly made such a batch quadratic (12k blobs: 3.4s vs 0.45s).
 
+Standalone detached imports do not apply state, so preflight uses
+`import_op_can_reject(op, true)`: only MovableList `Move`/`Set` element validation
+and Text `StyleEnd` anchor validation
+(`OpLog::validate_style_end_anchors_in_import_scope`, loro-dev/loro#1254) require a
+rollback scope. Text/List/Tree state validation still opens a scope
+when attached. An applied Text or scalar update can unlock a pre-existing bad
+MovableList pending change, so preflight includes pending `Move`/`Set` ops when
+`applies_to_dag` is true. The batch's history journal (the suffix journal after
+snapshot bootstrap) remains unconditional and is not replaced or nested by this
+optimization. Regression:
+`detached_text_import_that_unlocks_invalid_movable_list_ops_rolls_back`.
+
+`import_changes_and_apply_delta_to_state_if_needed` reads the detached flag once
+and uses that value for both preflight and the execution branches. Attach/detach
+can change the flag without holding the op log lock; reading it again could
+choose attached state application after preflight skipped its rollback scope.
+The batch keeps the txn mutex across force-detach, blob imports and reattach,
+and keeps its outer rollback scope; the per-blob decision does not replace it.
+Under `cfg(test)`, preflight forces rollback only for
+`applies_to_dag && !detached`, so detached tests still exercise this distinction.
+
 `crates/examples/examples/import_batch_perf.rs` is the ad-hoc probe for these shapes
 (not part of CI; run it on two revisions and compare).
+
+### Snapshot bootstrap measurement (#1193)
+
+`crates/examples/examples/import_batch_snapshot.rs` builds an equivalent synthetic
+editor workload: 1,108 paragraph blocks, nested node/attribute maps and child lists,
+2,216 marked texts, 12,189 containers total, and a 381,467-byte snapshot. Run with
+`cargo run -p examples --release --example import_batch_snapshot`. Each shape has
+two warmups and 12 samples alternating batch and split imports into fresh docs;
+state, frontiers and history versions are checked outside the timed region.
+
+Native Rust timings on Apple M5 Pro, comparing main `3827945f` with this fix:
+
+| Shape | Main batch (ms) | Fixed batch (ms) | Fixed split (ms) |
+| --- | ---: | ---: | ---: |
+| Snapshot + 1 update, import only | 68.270 | 0.782 | 0.545 |
+| Snapshot + 20 updates, import only | 147.777 | 1.169 | 1.044 |
+| Snapshot + 1 update, import + deep read | 87.120 | 10.665 | 9.986 |
+| Snapshot + 20 updates, import + deep read | 83.922 | 11.274 | 10.625 |
+
+These are local medians under concurrent machine load, not the issue author's
+document or browser measurements. The deterministic lazy-state regression below
+pins the mechanism independently of timing.
+
+## Partial success and `import_batch_detailed`
+
+`import_batch` is not all-or-nothing. A blob that fails on its own (a conflict with
+known ids, bytes that do not decode, a bad checksum) does not stop the loop and does
+not undo the others. The batch then returns the error of the **last blob to fail in
+import order** and keeps everything else, including a dep that unlocked parked
+changes. Only the closing checkout rolls the whole batch back. The owner kept this
+(loro-dev/loro#1258) and asked for a call that reports each blob.
+
+Once a blob's metadata has decoded, both calls run `LoroDoc::import_blobs_as_batch`
+(`crates/loro-internal/src/loro.rs`), so `import_batch_detailed` holds the transaction
+lock, checks for an open manual transaction before it detaches, and owns the rollback
+scope exactly as `import_batch` does. When none of the blobs decode, the detailed call
+returns each one as `Failed` before that section, as `import_batch` returns the decode
+error before it. The section commits the local transaction and, with detached editing,
+renews the peer id, so an empty decoded list must not enter it. `check_import_not_nested`
+runs first in both. These refusals are the outer `Err(ImportWhenInTxn)`: no blob was
+tried, so there is no detail to give.
+
+The result is `ImportBatchDetail { blobs, status, rollback_error }` (`src/encoding.rs`),
+with one `ImportBlobOutcome` per input blob:
+
+- Blobs are imported sorted by mode and change count, not in input order. `blobs` is
+  in **input order**, and each `Imported(status)` holds what that blob's import
+  returned at its turn. Its `pending` can be gone by the end of the batch, and the dep
+  that unlocked it counts those changes in its own `success`.
+- `status.success` is the union over the imported blobs. `status.pending` is
+  `pending_changes.version_range()` when the batch ends: everything the doc waits
+  for, updates parked before the batch included. The batch of one computes it the same
+  way, so the field means one thing. (`import_batch` of one blob returns that blob's
+  own pending instead. That is the plain `import` it forwards to, and it is unchanged.)
+- **Three outcomes, not `Result`.** After a rollback nothing of the batch is in the
+  doc, so a blob that imported cleanly cannot stay `Ok`: that would tell the caller its
+  ops are in the doc, the lie this PR removes from `import`. It cannot become the
+  checkout error either. The checkout validates the batch as a whole and does not know
+  which blob it rejected, so a copy of its error on every blob would blame the good
+  ones, and a caller that drops failed blobs would drop them. `RolledBack` carries no
+  error for that reason; the one error is in `rollback_error`. A blob that failed on
+  its own keeps `Failed`: it was never part of what was rolled back.
+- `rollback_error.is_some()` implies no `Imported` entry, `status.success` empty, the
+  doc at its pre-batch version and attached, and no event.
+- Metadata that does not decode (`decode_import_blob_meta`, which reads the header
+  and part of the body but skips the checksum) is `Failed` for that blob alone, and
+  the rest is imported. `import_batch` returns that error before it imports
+  anything, and has to keep doing so. This is the one input where the two calls leave
+  different documents. When every blob fails to decode, both leave the document
+  unchanged: the detailed call returns before the critical section too.
+- A batch of one is a plain attached import in both calls. The state validates it at
+  once, so its failure is `Failed`, never `RolledBack`. The detailed call maps the
+  import's `ImportWhenInTxn` to the outer `Err`; only the transaction checks produce
+  that error.
+- A detached doc has no closing checkout and no batch scope, so `rollback_error` stays
+  `None` and history the state would reject is `Imported`, as with `import`.
+- `Failed` does not promise that nothing of the blob is left. The usual failures are
+  found before anything is applied, but the weaker guarantee of the nested scope below
+  (a legacy blob that fails mid-decode keeps its prefix) applies here too.
+
+In `loro-crdt`, `importBatchDetailed` returns plain objects (`{ type: "imported" |
+"failed" | "rolledBack" }`, errors as the strings `import` throws) and is in the
+`decorateMethods` allowlist of `index.ts`, because the closing checkout emits events.
 
 ## Tests
 
 - `crates/loro-internal/src/tests/import_atomicity.rs`:
+  `import_batch_snapshot_keeps_untouched_state_lazy` (fails before #1193),
+  `import_batch_snapshot_checkout_failure_resets_state_and_history` (also checks
+  event silence and existing handles),
+  `import_batch_snapshot_preserves_preexisting_pending_changes`,
+  `import_batch_snapshot_panic_keeps_prefix_attached`,
+  `import_batch_snapshot_into_detached_empty_doc_only_updates_history`,
+  `corrupt_snapshot_batch_preserves_empty_handles`,
   `import_batch_with_unappliable_update_stays_attached_and_rolls_back` (also pins that
   batch-parked pendings do not survive the rollback),
   `import_batch_panic_leaves_doc_attached` (uses the `panic_at_batch_import_blob_for_test`
@@ -108,8 +236,18 @@ regression on out-of-order batches, where every blob parks and is later unlocked
   `failed_import_batch_reparks_prebatch_pending_changes`,
   `failed_import_batch_trims_only_its_own_entry_from_a_shared_pending_slot`,
   `failed_import_reparks_only_preexisting_pending_changes`.
+- `crates/loro/tests/import_batch_detailed.rs`: the outcome of each blob for a
+  conflict in the middle of a batch, a parked blob and its dep, a rolled-back batch,
+  unreadable metadata, a batch of one and a detached doc, each next to what
+  `import_batch` does with the same input. `crates/loro-internal/tests/import_in_txn.rs`
+  covers the refusals (manual transaction, callbacks).
+  `crates/loro-wasm/tests/import_batch_detailed.test.ts` covers the JS shape.
 - `crates/loro/tests/contracts/sync_import.rs`:
+  `snapshot_batch_matches_split_import_with_overlapping_and_concurrent_updates`
+  (1/20 updates, reversed order, duplicates, concurrent peer, snapshot roundtrip),
   `import_batch_failure_leaves_doc_attached_and_unchanged`.
+- `crates/loro-wasm/tests/import_batch_snapshot.test.ts`: JS batch/split equivalence
+  and a rejected suffix update that rolls back the bootstrap without events.
 - `crates/loro-internal/src/oplog/pending_changes.rs`: the `import_batch_*` regressions
   that assert the doc is attached after a batch.
 

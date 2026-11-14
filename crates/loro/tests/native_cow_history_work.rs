@@ -465,8 +465,8 @@ fn late_root_first_edit_reports_actual_sparse_initialization() {
                 branch.commit();
             });
             assert!(fork.kv_clone_observer_enabled);
-            immutable_block_metadata_copies += fork.kv_block_meta_entries_cloned
-                + mutation.kv_block_meta_entries_cloned;
+            immutable_block_metadata_copies +=
+                fork.kv_block_meta_entries_cloned + mutation.kv_block_meta_entries_cloned;
             dense_slots_initialized += fork.container_sparse_slots_initialized
                 + mutation.container_sparse_slots_initialized;
             point_edit_enumeration_entries += fork.container_slot_enumeration_entries

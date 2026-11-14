@@ -10,8 +10,7 @@ use crate::{
         ContainerID,
     },
     id::Counter,
-    op::{InnerContent, ListSlice, Op, RawOp, RawOpContent, SliceRange},
-    LoroValue,
+    op::{InnerContent, ListSlice, Op, RawOp, RawOpContent, ValueSlice},
 };
 use append_only_bytes::BytesSlice;
 use loro_common::{PeerID, ID};
@@ -19,7 +18,7 @@ use rustc_hash::FxHasher;
 use std::fmt;
 use std::hash::BuildHasherDefault;
 use std::{
-    num::NonZeroU16,
+    num::NonZeroU32,
     ops::{Range, RangeBounds},
     sync::Arc,
 };
@@ -66,35 +65,26 @@ impl std::ops::Deref for ArenaId {
         &self.0
     }
 }
-#[derive(Debug)]
-#[repr(transparent)]
-struct ArenaValue(LoroValue);
-impl Clone for ArenaValue {
-    fn clone(&self) -> Self {
-        #[cfg(any(test, feature = "test_utils"))]
-        crate::cow_work::arena_value_clone();
-        Self(self.0.clone())
-    }
-}
-type ArenaMap<K, V> = im::HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type ArenaMap<K, V> =
+    imbl::GenericHashMap<K, V, BuildHasherDefault<FxHasher>, imbl::shared_ptr::DefaultSharedPtr>;
 
 #[derive(Default)]
 struct ArenaContainers {
-    container_idx_to_id: im::Vector<ArenaId>,
+    container_idx_to_id: imbl::Vector<ArenaId>,
     /// Cached container depth. `None` means unknown or waiting on an unknown parent depth.
     /// Use `get_depth()` for authoritative reads; direct access is only a cache fast path.
-    depth: im::Vector<Option<NonZeroU16>>,
+    depth: imbl::Vector<Option<NonZeroU32>>,
     container_id_to_idx: ArenaMap<ContainerID, ContainerIdx>,
     /// The parent of each container.
     parents: ArenaMap<ContainerIdx, Option<ContainerIdx>>,
     /// All retention roots: top-level user roots **and** mergeable cids. Used by
     /// alive-container / shallow-snapshot retention walks that must see both.
-    root_c_idx: im::Vector<ContainerIdx>,
+    root_c_idx: imbl::Vector<ContainerIdx>,
     /// Subset of `root_c_idx` containing only top-level (non-mergeable) roots. This is the
     /// list user-facing APIs enumerate (`preferred_root_containers`, `get_value`,
     /// `get_deep_value`, jsonpath, ...). Keeping it pre-filtered means those paths do
     /// not pay a per-mergeable `is_mergeable()` parse on every call.
-    top_level_root_c_idx: im::Vector<ContainerIdx>,
+    top_level_root_c_idx: imbl::Vector<ContainerIdx>,
     /// Optional resolver used when querying parent for a container that has not been registered yet.
     /// If set, `get_parent` will try this resolver to lazily fetch and register the parent.
     ///
@@ -117,7 +107,6 @@ struct InnerSharedArena {
     // mutex so container id/index/parent/depth updates cannot acquire locks in
     // inconsistent orders.
     containers: RwLock<ArenaContainers>,
-    values: Mutex<im::Vector<ArenaValue>>,
     str: Arc<Mutex<StrArena>>,
 }
 
@@ -125,7 +114,6 @@ impl fmt::Debug for InnerSharedArena {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InnerSharedArena")
             .field("containers", &"<Mutex<_>>")
-            .field("values", &"<Mutex<_>>")
             .field("str", &"<Arc<Mutex<_>>>")
             .finish()
     }
@@ -140,25 +128,21 @@ pub struct SharedArena {
 
 pub(crate) struct SharedArenaRollback {
     container_len: usize,
-    values_len: usize,
     str: StrArenaCheckpoint,
 }
 
 /// How far the arena reached when something that refers into it was built, e.g. a parsed
-/// change block: it can only refer to containers, values, and text allocated before.
+/// change block: it can only refer to containers and text allocated before.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ArenaExtent {
     containers: usize,
-    values: usize,
     str_bytes: usize,
 }
 
 impl SharedArenaRollback {
     /// Whether rolling back to this checkpoint keeps everything within `extent`.
     pub(crate) fn keeps(&self, extent: ArenaExtent) -> bool {
-        extent.containers <= self.container_len
-            && extent.values <= self.values_len
-            && extent.str_bytes <= self.str.bytes_len()
+        extent.containers <= self.container_len && extent.str_bytes <= self.str.bytes_len()
     }
 }
 
@@ -191,6 +175,33 @@ impl ArenaContainers {
             return idx;
         }
 
+        // A mergeable Root's ID encodes its parent, which may be another unregistered mergeable
+        // Root, once per key of the path. Untrusted updates can carry thousands of keys, so walk
+        // the chain with a loop instead of recursing. Registration order (child first) and
+        // link order (topmost parent first) are unchanged.
+        let (idx, mut parent_id) = self.register_one(id);
+        let mut links = Vec::new();
+        let mut child = idx;
+        while let Some(pid) = parent_id.take() {
+            let parent = if let Some(&p) = self.container_id_to_idx.get(&pid) {
+                p
+            } else {
+                let (p, grandparent) = self.register_one(&pid);
+                parent_id = grandparent;
+                p
+            };
+            links.push((child, parent));
+            child = parent;
+        }
+        for (child, parent) in links.into_iter().rev() {
+            self.set_parent(child, Some(parent));
+        }
+        idx
+    }
+
+    /// Register `id`, which must be new, without linking it. Returns the parent a mergeable
+    /// Root's ID encodes; the caller registers it and links the two.
+    fn register_one(&mut self, id: &ContainerID) -> (ContainerIdx, Option<ContainerID>) {
         let idx = self.container_idx_to_id.len();
         self.container_idx_to_id.push_back(ArenaId(id.clone()));
         let idx = ContainerIdx::from_index_and_type(idx as u32, id.container_type());
@@ -206,25 +217,25 @@ impl ArenaContainers {
             (true, None) => {
                 self.push_root(idx, false);
                 self.parents.insert(idx, None);
-                self.depth.push_back(NonZeroU16::new(1));
+                self.depth.push_back(NonZeroU32::new(1));
+                (idx, None)
             }
             (true, Some((parent_id, _key, _kind))) => {
                 // Mergeable Roots are retention roots AND logical children. Push to `root_c_idx`
                 // so shallow snapshot's `retain_keys` does not GC the loser of a concurrent-kind
                 // conflict (whose state is reachable only by its deterministic cid, not through
-                // the parent marker); then `set_parent` for path/event resolution. They are
-                // deliberately absent from `top_level_root_c_idx` so user-facing root
+                // the parent marker); the caller then sets the parent for path/event resolution.
+                // They are deliberately absent from `top_level_root_c_idx` so user-facing root
                 // enumeration does not have to filter them out.
                 self.push_root(idx, true);
                 self.depth.push_back(None);
-                let parent_idx = self.register_container(&parent_id);
-                self.set_parent(idx, Some(parent_idx));
+                (idx, Some(parent_id))
             }
             (false, _) => {
                 self.depth.push_back(None);
+                (idx, None)
             }
         }
-        idx
     }
 
     fn set_parent(&mut self, child: ContainerIdx, parent: Option<ContainerIdx>) {
@@ -237,68 +248,96 @@ impl ArenaContainers {
                 // be assembling parent edges from KV snapshots, so resolving depth here would make
                 // arena -> KV and KV -> arena lock orders coexist.
                 if let Some(d) = self.depth[p.to_index() as usize] {
-                    self.depth[child.to_index() as usize] = NonZeroU16::new(d.get() + 1);
+                    self.depth[child.to_index() as usize] = Some(
+                        d.checked_add(1)
+                            .expect("InternalError: container depth overflows u32"),
+                    );
                 } else {
                     self.depth[child.to_index() as usize] = None;
                 }
             }
             None => {
-                self.depth[child.to_index() as usize] = NonZeroU16::new(1);
+                self.depth[child.to_index() as usize] = NonZeroU32::new(1);
             }
         }
     }
 
-    fn get_depth(&mut self, target: ContainerIdx) -> Option<NonZeroU16> {
-        if let Some(d) = self.depth[target.to_index() as usize] {
-            return Some(d);
+    /// The parent to compute `target`'s depth from: `Some(None)` for a top-level root, `None`
+    /// when the parent cannot be determined.
+    fn parent_for_depth(&mut self, target: ContainerIdx) -> Option<Option<ContainerIdx>> {
+        if let Some(p) = self.parents.get(&target) {
+            return Some(*p);
         }
 
-        let parent: Option<ContainerIdx> = if let Some(p) = self.parents.get(&target) {
-            *p
-        } else {
-            let id = self
-                .container_idx_to_id
-                .get(target.to_index() as usize)
-                .unwrap()
-                .clone();
-            if id.is_root() && !id.is_mergeable() {
-                None
-            } else {
-                // Mergeable Roots get registered via the main `register_container` path, which
-                // already wires their parent edge — they should never reach here with a missing
-                // `parents` entry. But for ordinary children whose parent isn't in the arena
-                // yet, fall back to the resolver.
-                let resolver = self.parent_resolver.clone()?;
-                let parent_id = resolver(id.0)?;
-                // Route through `register_container` so a freshly-discovered parent (especially
-                // a mergeable cid) lands in `root_c_idx`, gets its own parent edge wired up,
-                // and has `parents` initialized — instead of being half-registered with just
-                // `idx_to_id` / `id_to_idx` / `depth` and silently missing from retention walks.
-                let parent_idx =
-                    if let Some(idx) = self.container_id_to_idx.get(&parent_id).copied() {
-                        // Already in the arena. For a top-level root that was hand-registered
-                        // somewhere else without a `parents` entry, ensure it has one.
-                        if parent_id.is_root() && !parent_id.is_mergeable() {
-                            self.parents.entry(idx).or_insert(None);
-                            if self.depth[idx.to_index() as usize].is_none() {
-                                self.depth[idx.to_index() as usize] = NonZeroU16::new(1);
-                            }
-                        }
-                        idx
-                    } else {
-                        self.register_container(&parent_id)
-                    };
+        let id = self
+            .container_idx_to_id
+            .get(target.to_index() as usize)
+            .unwrap()
+            .clone();
+        if id.is_root() && !id.is_mergeable() {
+            return Some(None);
+        }
 
-                Some(parent_idx)
+        // Mergeable Roots get registered via the main `register_container` path, which
+        // already wires their parent edge — they should never reach here with a missing
+        // `parents` entry. But for ordinary children whose parent isn't in the arena
+        // yet, fall back to the resolver.
+        let resolver = self.parent_resolver.clone()?;
+        let parent_id = resolver(id.0)?;
+        // Route through `register_container` so a freshly-discovered parent (especially
+        // a mergeable cid) lands in `root_c_idx`, gets its own parent edge wired up,
+        // and has `parents` initialized — instead of being half-registered with just
+        // `idx_to_id` / `id_to_idx` / `depth` and silently missing from retention walks.
+        let parent_idx = if let Some(idx) = self.container_id_to_idx.get(&parent_id).copied() {
+            // Already in the arena. For a top-level root that was hand-registered
+            // somewhere else without a `parents` entry, ensure it has one.
+            if parent_id.is_root() && !parent_id.is_mergeable() {
+                self.parents.entry(idx).or_insert(None);
+                if self.depth[idx.to_index() as usize].is_none() {
+                    self.depth[idx.to_index() as usize] = NonZeroU32::new(1);
+                }
+            }
+            idx
+        } else {
+            self.register_container(&parent_id)
+        };
+
+        Some(Some(parent_idx))
+    }
+
+    /// Iterative: container chains come from untrusted updates and can be arbitrarily deep.
+    fn get_depth(&mut self, target: ContainerIdx) -> Option<NonZeroU32> {
+        // Containers on the way up whose depth is unknown, `target` first.
+        let mut chain = Vec::new();
+        let mut c = target;
+        let mut depth = loop {
+            if let Some(d) = self.depth[c.to_index() as usize] {
+                break d;
+            }
+            chain.push(c);
+            // A chain longer than the arena means the parent links form a cycle.
+            assert!(
+                chain.len() <= self.container_idx_to_id.len(),
+                "InternalError: the parent links of {:?} form a cycle",
+                self.container_id(target)
+            );
+            match self.parent_for_depth(c)? {
+                Some(p) => c = p,
+                None => {
+                    let c = chain.pop().unwrap();
+                    let d = NonZeroU32::MIN;
+                    self.depth[c.to_index() as usize] = Some(d);
+                    break d;
+                }
             }
         };
-
-        let d = match parent {
-            Some(p) => NonZeroU16::new(self.get_depth(p)?.get() + 1),
-            None => NonZeroU16::new(1),
-        };
-        self.depth[target.to_index() as usize] = d;
-        d
+        while let Some(c) = chain.pop() {
+            depth = depth
+                .checked_add(1)
+                .expect("InternalError: container depth overflows u32");
+            self.depth[c.to_index() as usize] = Some(depth);
+        }
+        Some(depth)
     }
 
     fn container_id(&self, idx: ContainerIdx) -> Option<ContainerID> {
@@ -347,7 +386,6 @@ impl SharedArena {
                         creator_resolver: None,
                     }
                 }),
-                values: Mutex::new(self.inner.values.lock().clone()),
                 str: self.inner.str.clone(),
             }),
         }
@@ -370,7 +408,6 @@ impl SharedArena {
     pub(crate) fn extent(&self) -> ArenaExtent {
         ArenaExtent {
             containers: self.inner.containers.read().container_idx_to_id.len(),
-            values: self.inner.values.lock().len(),
             str_bytes: self.inner.str.lock().bytes_len(),
         }
     }
@@ -379,13 +416,8 @@ impl SharedArena {
         let containers = self.inner.containers.read();
         let container_len = containers.container_idx_to_id.len();
         drop(containers);
-        let values_len = self.inner.values.lock().len();
         let str = self.inner.str.lock().checkpoint();
-        SharedArenaRollback {
-            container_len,
-            values_len,
-            str,
-        }
+        SharedArenaRollback { container_len, str }
     }
 
     /// Call it through the op log's change store (`ChangeStore::rollback_arena` and friends),
@@ -398,8 +430,7 @@ impl SharedArena {
     /// What the failed import may have told the arena about those containers is dropped: the
     /// parent links of normal containers registered since the checkpoint, and links to them.
     /// The resolvers find the links again from the kept history or the state. Roots keep their
-    /// links, which their IDs determine. Values and text are truncated; only parsed changes
-    /// refer to them. See `context/failed-import-arena-indices.md`.
+    /// links, which their IDs determine. Text is truncated; only parsed changes refer to it. See `context/failed-import-arena-indices.md`.
     pub(crate) fn rollback(&self, checkpoint: SharedArenaRollback) {
         {
             let mut guard = self.inner.containers.write();
@@ -422,11 +453,6 @@ impl SharedArena {
             }
         }
 
-        {
-            let mut values = self.inner.values.lock();
-            let len = checkpoint.values_len.min(values.len());
-            values.truncate(len);
-        }
         self.inner.str.lock().rollback(checkpoint.str);
     }
 
@@ -502,21 +528,15 @@ impl SharedArena {
         text_lock.alloc(std::str::from_utf8(bytes).unwrap());
     }
 
+    /// Bytes held by the string arena; it only ever grows.
+    #[cfg(test)]
+    pub(crate) fn str_len_bytes(&self) -> usize {
+        self.inner.str.lock().len_bytes()
+    }
+
     #[inline]
     pub fn utf16_len(&self) -> usize {
         self.inner.str.lock().len_utf16()
-    }
-
-    #[inline]
-    pub fn alloc_value(&self, value: LoroValue) -> usize {
-        let mut values_lock = self.inner.values.lock();
-        _alloc_value(&mut values_lock, value)
-    }
-
-    #[inline]
-    pub fn alloc_values(&self, values: impl Iterator<Item = LoroValue>) -> std::ops::Range<usize> {
-        let mut values_lock = self.inner.values.lock();
-        _alloc_values(&mut values_lock, values)
     }
 
     #[inline]
@@ -707,49 +727,6 @@ impl SharedArena {
         f(&self.inner.str.lock().slice_str_by_unicode(range))
     }
 
-    #[inline]
-    pub fn get_value(&self, idx: usize) -> Option<LoroValue> {
-        self.inner
-            .values
-            .lock()
-            .get(idx)
-            .map(|value| value.0.clone())
-    }
-
-    #[inline]
-    pub fn get_values(&self, range: Range<usize>) -> Vec<LoroValue> {
-        let values = self.inner.values.lock();
-        assert!(
-            range.start <= range.end && range.end <= values.len(),
-            "value range out of bounds"
-        );
-        range.map(|i| values[i].0.clone()).collect()
-    }
-
-    /// Whether the values in two ranges are equal, without cloning them.
-    pub(crate) fn value_slices_eq(&self, a: Range<usize>, b: Range<usize>) -> bool {
-        let values = self.inner.values.lock();
-        if a.start > a.end || b.start > b.end || a.end > values.len() || b.end > values.len() {
-            return false;
-        }
-        a.len() == b.len() && a.zip(b).all(|(a, b)| values[a].0 == values[b].0)
-    }
-
-    /// Present a contiguous copy of the requested values while holding the arena lock.
-    /// Persistent primary storage is gathered only for this explicitly contiguous API.
-    #[inline]
-    pub fn with_values<R>(&self, range: Range<usize>, f: impl FnOnce(&[LoroValue]) -> R) -> R {
-        let values = self.inner.values.lock();
-        assert!(
-            range.start <= range.end && range.end <= values.len(),
-            "value range out of bounds"
-        );
-        let gathered: Vec<_> = range.map(|i| values[i].0.clone()).collect();
-        #[cfg(any(test, feature = "test_utils"))]
-        crate::cow_work::arena_callback_materialized(gathered.len());
-        f(&gathered)
-    }
-
     pub fn convert_single_op(
         &self,
         container: &ContainerID,
@@ -763,9 +740,7 @@ impl SharedArena {
     }
 
     pub fn can_import_snapshot(&self) -> bool {
-        let str_empty = self.inner.str.lock().is_empty();
-        let values_empty = self.inner.values.lock().is_empty();
-        str_empty && values_empty
+        self.inner.str.lock().is_empty()
     }
 
     fn inner_convert_op(
@@ -784,25 +759,21 @@ impl SharedArena {
             },
             crate::op::RawOpContent::List(list) => match list {
                 ListOp::Insert { slice, pos } => match slice {
-                    ListSlice::RawData(values) => {
-                        let range = self.alloc_values(values.iter().cloned());
-                        Op {
-                            counter,
-                            container,
-                            content: crate::op::InnerContent::List(InnerListOp::Insert {
-                                slice: SliceRange::from(range.start as u32..range.end as u32),
-                                pos,
-                            }),
-                        }
-                    }
+                    ListSlice::RawData(values) => Op {
+                        counter,
+                        container,
+                        content: crate::op::InnerContent::List(InnerListOp::Insert {
+                            slice: ValueSlice::new(values.into_owned()),
+                            pos,
+                        }),
+                    },
                     ListSlice::RawStr { str, unicode_len } => {
-                        let (slice, info) = self.alloc_str_with_slice(&str);
+                        let (slice, _) = self.alloc_str_with_slice(&str);
                         Op {
                             counter,
                             container,
                             content: crate::op::InnerContent::List(InnerListOp::InsertText {
                                 slice,
-                                unicode_start: info.start as u32,
                                 unicode_len: unicode_len as u32,
                                 pos: pos as u32,
                             }),
@@ -947,8 +918,7 @@ impl SharedArena {
             .collect()
     }
 
-    // TODO: this can return a u16 directly now, since the depths are always valid
-    pub(crate) fn get_depth(&self, container: ContainerIdx) -> Option<NonZeroU16> {
+    pub(crate) fn get_depth(&self, container: ContainerIdx) -> Option<NonZeroU32> {
         if let Some(d) = self.inner.containers.read().depth[container.to_index() as usize] {
             return Some(d);
         }
@@ -956,17 +926,18 @@ impl SharedArena {
         // `ArenaContainers::get_depth` runs under the arena lock, where the creator resolver
         // cannot run, so resolve the missing parent links first.
         let mut c = container;
-        // Every step goes one level up, and no valid chain is deeper than `u16::MAX`.
+        // Every step goes one level up, and no valid chain is longer than the arena.
         let mut steps = 0usize;
         loop {
             steps += 1;
-            assert!(
-                steps <= u16::MAX as usize + 1,
-                "InternalError: the parent links of {:?} form a cycle",
-                self.idx_to_id(container)
-            );
             {
                 let containers = self.inner.containers.read();
+                // Resolving may register ancestors, so compare with the current size.
+                assert!(
+                    steps <= containers.container_idx_to_id.len() + 1,
+                    "InternalError: the parent links of {:?} form a cycle",
+                    containers.container_id(container)
+                );
                 if containers.depth[c.to_index() as usize].is_some() {
                     break;
                 }
@@ -986,24 +957,6 @@ impl SharedArena {
         }
         self.inner.containers.write().get_depth(container)
     }
-
-    pub(crate) fn iter_value_slice(
-        &self,
-        range: Range<usize>,
-    ) -> impl Iterator<Item = LoroValue> + '_ {
-        let values = self.inner.values.lock();
-        range
-            .into_iter()
-            .map(move |i| values.get(i).unwrap().0.clone())
-    }
-
-    #[allow(unused)]
-    pub(crate) fn log_all_values(&self) {
-        let values = self.inner.values.lock();
-        for (i, v) in values.iter().enumerate() {
-            loro_common::debug!("value {} {:?}", i, v.0);
-        }
-    }
 }
 
 fn _alloc_str_with_slice(
@@ -1013,26 +966,6 @@ fn _alloc_str_with_slice(
     let start = text_lock.len_bytes();
     let ans = _alloc_str(text_lock, str);
     (text_lock.slice_bytes(start..), ans)
-}
-
-fn _alloc_values(
-    values_lock: &mut MutexGuard<'_, im::Vector<ArenaValue>>,
-    values: impl Iterator<Item = LoroValue>,
-) -> Range<usize> {
-    let start = values_lock.len();
-    for value in values {
-        values_lock.push_back(ArenaValue(value));
-    }
-
-    start..values_lock.len()
-}
-
-fn _alloc_value(
-    values_lock: &mut MutexGuard<'_, im::Vector<ArenaValue>>,
-    value: LoroValue,
-) -> usize {
-    values_lock.push_back(ArenaValue(value));
-    values_lock.len() - 1
 }
 
 fn _alloc_str(text_lock: &mut MutexGuard<'_, StrArena>, str: &str) -> StrAllocResult {
@@ -1083,12 +1016,8 @@ mod tests {
     };
 
     #[test]
-    fn cow_value_tail_and_id_registrations_keep_owner_local_rollback() {
+    fn cow_id_registrations_keep_owner_local_rollback() {
         let source = SharedArena::new();
-        assert_eq!(
-            source.alloc_values((0..257).map(|v| LoroValue::I64(v))),
-            0..257
-        );
         let ids: Vec<_> = (0..129)
             .map(|i| ContainerID::new_normal(ID::new(7, i), ContainerType::Map))
             .collect();
@@ -1096,44 +1025,25 @@ mod tests {
         crate::cow_work::reset();
         let branch = source.fork_cow();
         let fork_work = crate::cow_work::take();
-        assert!(fork_work.arena_value_entries_cloned <= 64);
         assert!(fork_work.arena_id_entries_cloned <= 64);
         let checkpoint = branch.checkpoint_for_rollback();
-        crate::cow_work::reset();
-        assert_eq!(branch.alloc_value(LoroValue::I64(999)), 257);
-        let append_work = crate::cow_work::take();
-        assert!(append_work.arena_value_entries_cloned <= 64);
-        eprintln!("ARENA_VALUE_WORK fork={fork_work:?} append={append_work:?}");
         let new_id = ContainerID::new_normal(ID::new(7, 200), ContainerType::Text);
         let new_idx = branch.register_container(&new_id);
-        assert_eq!(source.get_value(257), None);
         assert!(source.get_container_id(new_idx).is_none());
         let held = branch.fork_cow();
         branch.rollback(checkpoint);
-        assert_eq!(branch.get_value(257), None);
-        assert_eq!(held.get_value(257), Some(LoroValue::I64(999)));
-        // Container indices, unlike value tails, intentionally survive rollback.
+        // Stable container indices intentionally survive rollback.
         assert_eq!(branch.get_container_id(new_idx), Some(new_id.clone()));
         assert_eq!(held.get_container_id(new_idx), Some(new_id));
         for (id, idx) in ids.iter().zip(indices) {
             assert_eq!(source.get_container_id(idx).as_ref(), Some(id));
             assert_eq!(branch.get_container_id(idx).as_ref(), Some(id));
         }
-        assert_eq!(source.alloc_value(LoroValue::I64(111)), 257);
-        assert_eq!(branch.alloc_value(LoroValue::I64(222)), 257);
-        assert_eq!(source.get_value(257), Some(LoroValue::I64(111)));
-        assert_eq!(branch.get_value(257), Some(LoroValue::I64(222)));
-        assert_eq!(held.get_value(257), Some(LoroValue::I64(999)));
-        assert_eq!(
-            source.get_values(63..66),
-            vec![LoroValue::I64(63), LoroValue::I64(64), LoroValue::I64(65)]
-        );
     }
 
     #[test]
-    fn cow_arena_callbacks_preserve_requested_ranges_and_id_order() {
+    fn cow_arena_callback_preserves_id_order() {
         let arena = SharedArena::new();
-        arena.alloc_values((0..129).map(LoroValue::I64));
         let ids: Vec<_> = (0..129)
             .map(|i| ContainerID::new_normal(ID::new(7, i), ContainerType::Text))
             .collect();
@@ -1142,28 +1052,8 @@ mod tests {
         }
         crate::cow_work::reset();
         assert_eq!(arena.with_idx_to_id(Clone::clone), ids);
-        assert_eq!(
-            arena.with_values(63..66, |v| v.to_vec()),
-            vec![LoroValue::I64(63), LoroValue::I64(64), LoroValue::I64(65)]
-        );
-        assert_eq!(arena.with_values(129..129, |v| v.len()), 0);
         let callback_work = crate::cow_work::take();
-        assert_eq!(callback_work.arena_callback_entries_materialized, 132);
-        eprintln!("ARENA_CALLBACK_WORK {callback_work:?}");
-        assert!(arena.value_slices_eq(129..129, 0..0));
-        assert!(!arena.value_slices_eq(66..63, 0..0));
-        assert!(!arena.value_slices_eq(129..130, 0..1));
-        // Each invalid request must reach its own range guard, not a mutex
-        // poisoned by the preceding deliberate panic.
-        let other = arena.fork_cow();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || arena.with_values(66..63, |_| ())
-        ))
-        .is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || other.with_values(129..130, |_| ())
-        ))
-        .is_err());
+        assert_eq!(callback_work.arena_callback_entries_materialized, 129);
     }
 
     /// When a non-mergeable child is registered, then later asks for its depth and the parent

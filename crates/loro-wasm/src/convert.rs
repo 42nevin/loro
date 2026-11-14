@@ -2,7 +2,9 @@ use js_sys::{Array, Map, Object, Reflect, Uint8Array};
 use loro_common::{ContainerID, IdLp, LoroListValue, LoroMapValue, LoroValue};
 use loro_delta::{array_vec, DeltaRopeBuilder};
 use loro_internal::delta::{ResolvedMapDelta, ResolvedMapValue};
-use loro_internal::encoding::{ImportBlobMetadata, ImportStatus};
+use loro_internal::encoding::{
+    ImportBatchDetail, ImportBlobMetadata, ImportBlobOutcome, ImportStatus,
+};
 use loro_internal::event::{Diff, ListDeltaMeta, ListDiff, TextDiff, TextMeta};
 use loro_internal::handler::{Handler, TextDelta, ValueOrHandler};
 use loro_internal::json::JsonSchema;
@@ -358,37 +360,7 @@ pub(crate) fn js_to_cursor(js: JsValue) -> JsResult<Cursor> {
 }
 
 pub(crate) fn convert(value: LoroValue) -> JsResult<JsValue> {
-    Ok(match value {
-        LoroValue::Null => JsValue::NULL,
-        LoroValue::Bool(b) => JsValue::from_bool(b),
-        LoroValue::Double(f) => JsValue::from_f64(f),
-        LoroValue::I64(i) => JsValue::from_f64(i as f64),
-        LoroValue::String(s) => JsValue::from_str(&s),
-        LoroValue::List(list) => {
-            let arr = Array::new_with_length(list.len() as u32);
-            for (i, v) in list.as_ref().iter().cloned().enumerate() {
-                arr.set(i as u32, convert(v)?);
-            }
-            arr.into_js_result()?
-        }
-        LoroValue::Map(m) => {
-            let map = Object::new();
-            for (k, v) in m.as_ref().iter() {
-                let str: &str = k;
-                js_sys::Reflect::set(&map, &JsValue::from_str(str), &convert(v.clone())?)?;
-            }
-
-            map.into_js_result()?
-        }
-        LoroValue::Container(container_id) => JsValue::from(&container_id),
-        LoroValue::Binary(binary) => {
-            let arr = Uint8Array::new_with_length(binary.len() as u32);
-            for (i, v) in binary.iter().enumerate() {
-                arr.set_index(i as u32, *v);
-            }
-            arr.into_js_result()?
-        }
-    })
+    loro_common::try_loro_value_to_js_value(value)
 }
 
 impl From<ImportBlobMetadata> for JsImportBlobMetadata {
@@ -486,6 +458,41 @@ pub(crate) fn import_status_to_js_value(status: ImportStatus) -> JsResult<JsValu
             None => JsValue::null(),
             Some(pending) => id_span_vector_to_js_value(pending),
         },
+    )?;
+    Ok(obj.into())
+}
+
+pub(crate) fn import_batch_detail_to_js_value(detail: ImportBatchDetail) -> JsResult<JsValue> {
+    let set = |obj: &Object, key: &str, value: &JsValue| -> JsResult<()> {
+        Reflect::set(obj, &JsValue::from_str(key), value)?;
+        Ok(())
+    };
+    let blobs = Array::new();
+    for blob in detail.blobs {
+        let obj = Object::new();
+        match blob {
+            ImportBlobOutcome::Imported(status) => {
+                set(&obj, "type", &JsValue::from_str("imported"))?;
+                set(&obj, "status", &import_status_to_js_value(status)?)?;
+            }
+            ImportBlobOutcome::Failed(err) => {
+                set(&obj, "type", &JsValue::from_str("failed"))?;
+                set(&obj, "error", &JsValue::from(err))?;
+            }
+            ImportBlobOutcome::RolledBack => {
+                set(&obj, "type", &JsValue::from_str("rolledBack"))?;
+            }
+        }
+        blobs.push(&obj);
+    }
+
+    let obj = Object::new();
+    set(&obj, "blobs", &blobs)?;
+    set(&obj, "status", &import_status_to_js_value(detail.status)?)?;
+    set(
+        &obj,
+        "rollbackError",
+        &detail.rollback_error.map_or(JsValue::NULL, JsValue::from),
     )?;
     Ok(obj.into())
 }

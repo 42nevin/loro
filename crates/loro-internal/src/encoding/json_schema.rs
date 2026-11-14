@@ -8,7 +8,7 @@ use crate::{
         richtext::TextStyleInfoFlag,
         tree::tree_op::TreeOp,
     },
-    op::{FutureInnerContent, InnerContent, Op, SliceRange},
+    op::{FutureInnerContent, InnerContent, Op, ValueSlice},
     oplog::BlockChangeRef,
     version::Frontiers,
     OpLog, VersionVector,
@@ -41,35 +41,37 @@ fn refine_vv(vv: &VersionVector, oplog: &OpLog) -> VersionVector {
     refined
 }
 
-pub(crate) fn export_json<'a, 'c: 'a>(
+pub(crate) fn try_export_json<'a, 'c: 'a>(
     oplog: &'c OpLog,
     start_vv: &VersionVector,
     end_vv: &VersionVector,
     with_peer_compression: bool,
-) -> JsonSchema {
+) -> LoroResult<JsonSchema> {
     let actual_start_vv = refine_vv(start_vv, oplog);
     let actual_end_vv = refine_vv(end_vv, oplog);
 
-    let frontiers = oplog.dag.vv_to_frontiers(&actual_start_vv);
+    let frontiers = oplog.dag.try_vv_to_frontiers(&actual_start_vv)?;
 
     let diff_changes = init_encode(oplog, &actual_start_vv, &actual_end_vv);
+    // Legacy iteration records a bad block and skips it. Do not return that gap.
+    oplog.check_history_parsable()?;
     if with_peer_compression {
         let mut peer_register = ValueRegister::<PeerID>::new();
         let changes = encode_changes(&diff_changes, &oplog.arena, Some(&mut peer_register));
-        JsonSchema {
+        Ok(JsonSchema {
             changes,
             schema_version: SCHEMA_VERSION,
             peers: Some(peer_register.unwrap_vec()),
             start_version: frontiers,
-        }
+        })
     } else {
         let changes = encode_changes(&diff_changes, &oplog.arena, None);
-        JsonSchema {
+        Ok(JsonSchema {
             changes,
             schema_version: SCHEMA_VERSION,
             peers: None,
             start_version: frontiers,
-        }
+        })
     }
 }
 
@@ -306,8 +308,7 @@ pub(crate) fn encode_change(
             ContainerType::List => match content {
                 InnerContent::List(list) => JsonOpContent::List(match list {
                     InnerListOp::Insert { slice, pos } => {
-                        let mut values =
-                            arena.get_values(slice.0.start as usize..slice.0.end as usize);
+                        let mut values = slice.as_slice().to_vec();
                         values.iter_mut().for_each(|x| {
                             if let LoroValue::Container(id) = x {
                                 if id.is_normal() {
@@ -338,8 +339,7 @@ pub(crate) fn encode_change(
             ContainerType::MovableList => match content {
                 InnerContent::List(list) => JsonOpContent::MovableList(match list {
                     InnerListOp::Insert { slice, pos } => {
-                        let mut values =
-                            arena.get_values(slice.0.start as usize..slice.0.end as usize);
+                        let mut values = slice.as_slice().to_vec();
                         values.iter_mut().for_each(|x| {
                             if let LoroValue::Container(id) = x {
                                 if id.is_normal() {
@@ -398,7 +398,6 @@ pub(crate) fn encode_change(
                 InnerContent::List(list) => JsonOpContent::Text(match list {
                     InnerListOp::InsertText {
                         slice,
-                        unicode_start: _,
                         unicode_len: _,
                         pos,
                     } => {
@@ -575,7 +574,7 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
         for op in json_ops {
             let next_counter = validate_json_op_counter(expected_counter, &op)?;
             let op = decode_op(op, arena, &peers)?;
-            validate_json_op_created_container_ids(id.peer, &op, arena)?;
+            validate_json_op_created_container_ids(id.peer, &op)?;
             ops.push(op);
             expected_counter = next_counter;
         }
@@ -670,17 +669,13 @@ fn validate_json_op_counter(expected_counter: Counter, op: &json::JsonOp) -> Lor
         .ok_or_else(|| LoroError::DecodeError("invalid json op counter: counter overflow".into()))
 }
 
-fn validate_json_op_created_container_ids(
-    peer: PeerID,
-    op: &Op,
-    arena: &SharedArena,
-) -> LoroResult<()> {
+fn validate_json_op_created_container_ids(peer: PeerID, op: &Op) -> LoroResult<()> {
     match &op.content {
         InnerContent::List(list) => match list {
             InnerListOp::Insert { slice, .. } => {
-                for (offset, value) in arena.iter_value_slice(slice.to_range()).enumerate() {
+                for (offset, value) in slice.as_slice().iter().enumerate() {
                     let LoroValue::Container(id) = value else {
-                        validate_json_value_has_no_container_refs(&value)?;
+                        validate_json_value_has_no_container_refs(value)?;
                         continue;
                     };
                     let offset = Counter::try_from(offset).map_err(|_| {
@@ -691,7 +686,7 @@ fn validate_json_op_created_container_ids(
                     let counter = op.counter.checked_add(offset).ok_or_else(|| {
                         LoroError::DecodeError("invalid json container id: counter overflow".into())
                     })?;
-                    validate_json_created_container_id(&id, ID::new(peer, counter))?;
+                    validate_json_created_container_id(id, ID::new(peer, counter))?;
                 }
             }
             InnerListOp::Set { value, .. } => {
@@ -798,7 +793,6 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                     let (slice, result) = arena.alloc_str_with_slice(&text);
                     InnerContent::List(InnerListOp::InsertText {
                         slice,
-                        unicode_start: result.start as u32,
                         unicode_len: (result.end - result.start) as u32,
                         pos,
                     })
@@ -852,9 +846,8 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                             }
                         }
                     }
-                    let range = arena.alloc_values(values.iter().cloned());
                     InnerContent::List(InnerListOp::Insert {
-                        slice: SliceRange::new(range.start as u32..range.end as u32),
+                        slice: ValueSlice::new(values),
                         pos: pos as usize,
                     })
                 }
@@ -889,9 +882,8 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                             }
                         }
                     }
-                    let range = arena.alloc_values(values.iter().cloned());
                     InnerContent::List(InnerListOp::Insert {
-                        slice: SliceRange::new(range.start as u32..range.end as u32),
+                        slice: ValueSlice::new(values),
                         pos: pos as usize,
                     })
                 }
@@ -1899,17 +1891,21 @@ mod tests {
         list.insert(0, "a").unwrap();
         list.insert(0, "b").unwrap();
         list.insert(0, "c").unwrap();
-        let json = doc.export_json_updates(
-            &VersionVector::from_iter(vec![(0, 1)]),
-            &VersionVector::from_iter(vec![(0, 2)]),
-            true,
-        );
+        let json = doc
+            .export_json_updates(
+                &VersionVector::from_iter(vec![(0, 1)]),
+                &VersionVector::from_iter(vec![(0, 2)]),
+                true,
+            )
+            .unwrap();
         assert_eq!(json.changes[0].ops.len(), 1);
-        let json = doc.export_json_updates(
-            &VersionVector::from_iter(vec![(0, 0)]),
-            &VersionVector::from_iter(vec![(0, 2)]),
-            true,
-        );
+        let json = doc
+            .export_json_updates(
+                &VersionVector::from_iter(vec![(0, 0)]),
+                &VersionVector::from_iter(vec![(0, 2)]),
+                true,
+            )
+            .unwrap();
         assert_eq!(json.changes[0].ops.len(), 2);
     }
 }

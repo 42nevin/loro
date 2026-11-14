@@ -13,12 +13,7 @@ use crate::loro::ExportMode;
 use crate::oplog::CriticalVersionSearch;
 use crate::{LoroDoc, VersionVector};
 
-fn exchange(a: &LoroDoc, b: &LoroDoc) {
-    let ua = a.export(ExportMode::updates(&b.oplog_vv())).unwrap();
-    let ub = b.export(ExportMode::updates(&a.oplog_vv())).unwrap();
-    a.import(&ub).unwrap();
-    b.import(&ua).unwrap();
-}
+use super::exchange;
 
 /// Two peers that edit concurrently and fully sync after every round.
 fn criss_cross(rounds: usize) -> (LoroDoc, LoroDoc) {
@@ -580,4 +575,491 @@ fn criss_cross_sync_never_rebuilds_the_list_tracker() {
         rebuilds, 0,
         "concurrent list imports must not rebuild the tracker"
     );
+}
+
+/// What a forward walk through half-synced versions of two concurrent
+/// branches does to one container's diff calculator: the stops, and the doc.
+fn half_synced_walk(
+    rounds: usize,
+    edit: impl Fn(&LoroDoc, usize),
+) -> (LoroDoc, Vec<crate::version::Frontiers>) {
+    let a = LoroDoc::new_auto_commit();
+    a.set_peer_id(1).unwrap();
+    let b = LoroDoc::new_auto_commit();
+    b.set_peer_id(2).unwrap();
+    let mut stops = vec![a.oplog_frontiers()];
+    for round in 0..rounds {
+        for d in [&a, &b] {
+            edit(d, round);
+            d.commit_then_renew();
+        }
+        // `{A_i}` is not critical (B_i is concurrent), so the step to
+        // `{A_i, B_i}` replays from the previous sync point and re-applies
+        // A_i's ops to a tracker that already has them.
+        stops.push(a.oplog_frontiers());
+        exchange(&a, &b);
+        stops.push(a.oplog_frontiers());
+    }
+    (a, stops)
+}
+
+/// Walks `stops` with one persisted calculator, returns the calculator's
+/// table size for `idx`, and checks the doc's checkouts against forks.
+fn walk_and_measure(
+    doc: &LoroDoc,
+    stops: &[crate::version::Frontiers],
+    idx: crate::container::idx::ContainerIdx,
+    table_len: impl Fn(&crate::diff_calc::ContainerDiffCalculator) -> usize,
+) -> usize {
+    use crate::diff_calc::{DiffCalculator, FULL_TRACKER_REBUILD_COUNT};
+
+    let len = {
+        let oplog = doc.oplog().lock();
+        let mut calc = DiffCalculator::new(true);
+        let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+        for w in stops.windows(2) {
+            let before = oplog.dag.frontiers_to_vv(&w[0]).unwrap();
+            let after = oplog.dag.frontiers_to_vv(&w[1]).unwrap();
+            calc.calc_diff_internal(&oplog, &before, &w[0], &after, &w[1], None);
+        }
+        assert_eq!(
+            FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before,
+            0,
+            "a rebuild would reset the table and mask the growth"
+        );
+        let depth = oplog.arena.get_depth(idx);
+        let (_, c) = calc.get_or_create_calc(idx, depth);
+        table_len(c)
+    };
+
+    for stop in stops {
+        doc.checkout(stop).unwrap();
+        assert_eq!(
+            doc.get_deep_value(),
+            doc.fork_at(stop).unwrap().get_deep_value()
+        );
+    }
+    doc.checkout_to_latest();
+    len
+}
+
+/// The diff calculators' text and value tables record what the tracker
+/// applies. A re-replayed insert, which the tracker skips, must not be
+/// recorded again (it kept growing the tables and using up their `u32`
+/// index space on every forward checkout). The applied prefix of a partly
+/// re-replayed op is covered by `insert_with_builds_content_only_for_the_unapplied_suffix`.
+/// See `context/text-arena-growth.md`.
+#[test]
+fn persisted_walks_record_each_text_char_once() {
+    use crate::cursor::PosType;
+    use crate::diff_calc::ContainerDiffCalculator;
+    use crate::handler::HandlerTrait;
+
+    let rounds = 50;
+    let (doc, stops) = half_synced_walk(rounds, |d, round| {
+        let t = d.get_text("t");
+        t.insert(
+            0,
+            if round % 2 == 0 { "ab" } else { "文😀" },
+            PosType::Unicode,
+        )
+        .unwrap();
+    });
+    let idx = doc.get_text("t").idx();
+    let len = walk_and_measure(&doc, &stops, idx, |c| {
+        let ContainerDiffCalculator::Richtext(text) = c else {
+            panic!("expected a richtext calculator");
+        };
+        text.tracked_text_len()
+    });
+    assert_eq!(len, 2 * 2 * rounds);
+}
+
+#[test]
+fn persisted_walks_record_each_list_value_once() {
+    use crate::diff_calc::ContainerDiffCalculator;
+    use crate::handler::HandlerTrait;
+
+    let rounds = 50;
+    let (doc, stops) = half_synced_walk(rounds, |d, round| {
+        let l = d.get_list("l");
+        l.insert(0, round as i64).unwrap();
+        l.insert(0, format!("v{round}")).unwrap();
+    });
+    let idx = doc.get_list("l").idx();
+    let len = walk_and_measure(&doc, &stops, idx, |c| {
+        let ContainerDiffCalculator::List(list) = c else {
+            panic!("expected a list calculator");
+        };
+        list.tracked_values_len()
+    });
+    assert_eq!(len, 2 * 2 * rounds);
+}
+
+/// The movable-list calculator rebuilds its tracker on these steps (base !=
+/// from), which replaces the table; this pins that it still holds one copy.
+#[test]
+fn persisted_walks_record_each_movable_list_value_once() {
+    use crate::diff_calc::ContainerDiffCalculator;
+    use crate::handler::HandlerTrait;
+
+    let rounds = 50;
+    let (doc, stops) = half_synced_walk(rounds, |d, round| {
+        let l = d.get_movable_list("m");
+        l.insert(0, round as i64).unwrap();
+        l.insert(0, format!("v{round}")).unwrap();
+        if l.len() > 2 {
+            l.mov(0, l.len() - 1).unwrap();
+        }
+    });
+    let idx = doc.get_movable_list("m").idx();
+    let len = walk_and_measure(&doc, &stops, idx, |c| {
+        let ContainerDiffCalculator::MovableList(list) = c else {
+            panic!("expected a movable list calculator");
+        };
+        list.tracked_values_len()
+    });
+    assert_eq!(len, 2 * 2 * rounds);
+}
+
+/// L13: filtering is a projection of yielded changes, never of their causal
+/// context. Record the author's actual version before each retained op as an
+/// oracle independent of the replay iterator (both iterator entry points share
+/// an implementation).
+#[test]
+fn filtered_replay_preserves_full_causal_context() {
+    use crate::handler::HandlerTrait;
+    use loro_common::ID;
+
+    let a = LoroDoc::new_auto_commit();
+    a.set_peer_id(1).unwrap();
+    a.get_map("noise").insert("seed", 0).unwrap();
+    a.commit_then_renew();
+    let b = a.fork();
+    b.set_peer_id(2).unwrap();
+    let c = a.fork();
+    c.set_peer_id(3).unwrap();
+    // A transitive dependency containing no target-container operations.
+    b.get_map("noise").insert("remote", 1).unwrap();
+    b.commit_then_renew();
+    a.import(&b.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    a.get_map("noise").insert("local", 2).unwrap();
+    a.commit_then_renew();
+    let first_context = a.oplog_vv();
+    let first_id = ID::new(1, first_context.get(&1).copied().unwrap());
+    a.get_text("target").insert_unicode(0, "x").unwrap();
+    a.commit_then_renew();
+    // An unrelated op inside the retained change must still count toward the
+    // author's prefix when its later target op is handed to the tracker.
+    let second_change_context = a.oplog_vv();
+    a.get_map("noise").insert("mixed", 3).unwrap();
+    let mut second_context = second_change_context.clone();
+    let second_id = ID::new(1, second_context.get(&1).copied().unwrap() + 1);
+    second_context.extend_to_include_end_id(second_id);
+    a.get_text("target").insert_unicode(1, "y").unwrap();
+    a.commit_then_renew();
+    let historical = a.oplog_vv();
+    // Concurrent retained and skipped changes must not leak into A's context.
+    let concurrent_context = c.oplog_vv();
+    c.get_text("target").insert_unicode(0, "z").unwrap();
+    c.commit_then_renew();
+    c.get_map("noise").insert("concurrent", 4).unwrap();
+    c.commit_then_renew();
+    a.import(&c.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+
+    for cold in [false, true] {
+        let restored = LoroDoc::new_auto_commit();
+        let doc = if cold {
+            restored
+                .import(&a.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+            &restored
+        } else {
+            &a
+        };
+        let idx = doc.get_text("target").idx();
+        let oplog = doc.oplog().lock();
+        for target in [&historical, oplog.dag.vv()] {
+            let heads = oplog.dag.vv_to_frontiers(target);
+            let (_, iter) = oplog.iter_from_replay_base_causally_filtered(
+                &VersionVector::default(),
+                &Default::default(),
+                target,
+                &heads,
+                Some(idx),
+            );
+            let mut seen = std::collections::HashMap::new();
+            for (change, (start, end), context) in iter {
+                assert!(change.ops.iter().any(|op| op.container == idx));
+                let mut expected_change_context = oplog.dag.frontiers_to_vv(&change.deps).unwrap();
+                expected_change_context.extend_to_include_end_id(change.id);
+                assert_eq!(*context.borrow(), expected_change_context);
+                for op in change
+                    .ops
+                    .iter()
+                    .filter(|op| op.container == idx && op.counter >= start && op.counter < end)
+                {
+                    let id = ID::new(change.peer(), op.counter);
+                    let mut actual = context.borrow().clone();
+                    actual.extend_to_include_end_id(id);
+                    assert!(seen.insert(id, actual).is_none());
+                }
+            }
+            assert_eq!(seen.get(&first_id), Some(&first_context));
+            assert_eq!(seen.get(&second_id), Some(&second_context));
+            if target == &historical {
+                assert_eq!(seen.len(), 2);
+            } else {
+                assert_eq!(seen.len(), 3);
+                assert_eq!(seen.get(&ID::new(3, 0)), Some(&concurrent_context));
+            }
+        }
+    }
+}
+
+/// D8b / section 4.1: filtering must not change the selected base, its
+/// criticality certificate, the mode, or retained changes' ranges/contexts.
+#[test]
+fn filtered_replay_preserves_critical_base_and_checkout_contract() {
+    use crate::handler::HandlerTrait;
+    let (doc, sync, before, after) = one_concurrent_import(4);
+    let idx = doc.get_text("t").idx();
+    let absent = doc.get_text("absent").idx();
+    let oplog = doc.oplog().lock();
+    for (from, to) in [(&before, &after), (&after, &before), (&sync, &after)] {
+        let from_heads = oplog.dag.vv_to_frontiers(from);
+        let to_heads = oplog.dag.vv_to_frontiers(to);
+        let (expected_base, iter) =
+            oplog.iter_from_replay_base_causally(from, &from_heads, to, &to_heads);
+        let expected: Vec<_> = iter
+            .map(|(c, range, vv)| (c.id, range, vv.borrow().clone()))
+            .collect();
+        assert!(!expected.is_empty());
+        for filter in [idx, absent] {
+            let (base, iter) = oplog.iter_from_replay_base_causally_filtered(
+                from,
+                &from_heads,
+                to,
+                &to_heads,
+                Some(filter),
+            );
+            assert_eq!(base.vv, expected_base.vv);
+            assert_eq!(base.is_critical, expected_base.is_critical);
+            assert_eq!(base.diff_mode, expected_base.diff_mode);
+            assert_eq!(
+                base.concurrent_containers,
+                expected_base.concurrent_containers
+            );
+            let actual: Vec<_> = iter
+                .map(|(c, range, vv)| (c.id, range, vv.borrow().clone()))
+                .collect();
+            if filter == idx {
+                assert_eq!(actual, expected);
+            } else {
+                assert!(actual.is_empty());
+            }
+        }
+    }
+}
+
+// ---- Trusting a critical replay base across a retreat ----
+
+#[test]
+fn retreat_target_is_certified_critical() {
+    let a = LoroDoc::new_auto_commit();
+    a.set_peer_id(1).unwrap();
+    a.get_list("l").insert(0, "seed").unwrap();
+    a.commit_then_renew();
+    let target = a.oplog_vv();
+    let target_frontiers = a.oplog_frontiers();
+    for i in 0..4 {
+        a.get_list("l").insert(0, i).unwrap();
+        a.commit_then_renew();
+    }
+    let latest = a.oplog_vv();
+    let latest_frontiers = a.oplog_frontiers();
+
+    let oplog = a.oplog().lock();
+    let (base, _) = oplog.iter_from_replay_base_causally(
+        &latest,
+        &latest_frontiers,
+        &target,
+        &target_frontiers,
+    );
+    assert_eq!(base.vv, target);
+    assert!(base.is_critical);
+    assert_eq!(base.diff_mode, DiffMode::Checkout);
+}
+
+/// Peer 2's change does not cover peer 1's, so the target is not critical.
+#[test]
+fn retreat_over_concurrent_history_is_not_certified() {
+    let a = LoroDoc::new_auto_commit();
+    a.set_peer_id(1).unwrap();
+    a.get_list("l").insert(0, "a").unwrap();
+    a.commit_then_renew();
+    let target = a.oplog_vv();
+    let target_frontiers = a.oplog_frontiers();
+    let b = LoroDoc::new_auto_commit();
+    b.set_peer_id(2).unwrap();
+    b.get_list("l").insert(0, "b").unwrap();
+    b.commit_then_renew();
+    a.import(&b.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    let latest = a.oplog_vv();
+    let latest_frontiers = a.oplog_frontiers();
+
+    let oplog = a.oplog().lock();
+    let (base, _) = oplog.iter_from_replay_base_causally(
+        &latest,
+        &latest_frontiers,
+        &target,
+        &target_frontiers,
+    );
+    assert!(
+        !(base.vv == target && base.is_critical),
+        "a target concurrent with the retreated change is not critical"
+    );
+}
+
+/// The shape of an editor's "convert to paths": many movable lists in one commit.
+#[test]
+fn undo_of_a_commit_that_makes_lists_never_rebuilds_their_trackers() {
+    use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
+    use crate::{ListHandler, MapHandler, MovableListHandler, UndoManager};
+
+    let doc = LoroDoc::new_auto_commit();
+    doc.set_peer_id(1).unwrap();
+    doc.get_list("history").insert(0, "older").unwrap();
+    doc.get_map("root").insert("title", "paths").unwrap();
+    doc.commit_then_renew();
+    let undo = UndoManager::new(&doc);
+    undo.set_merge_interval(0);
+    let before = doc.get_deep_value();
+
+    let paths = doc
+        .get_map("root")
+        .insert_container("paths", ListHandler::new_detached())
+        .unwrap();
+    for p in 0..8 {
+        let path = paths.push_container(MapHandler::new_detached()).unwrap();
+        let anchors = path
+            .insert_container("anchors", MovableListHandler::new_detached())
+            .unwrap();
+        for k in 0..6 {
+            let anchor = anchors.push_container(MapHandler::new_detached()).unwrap();
+            anchor.insert("x", (p * 10 + k) as i64).unwrap();
+        }
+        anchors.mov(0, 5).unwrap();
+        anchors.set(1, "set").unwrap();
+        anchors.delete(2, 1).unwrap();
+    }
+    doc.commit_then_renew();
+    let after = doc.get_deep_value();
+
+    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    assert!(undo.undo().unwrap());
+    assert_eq!(doc.get_deep_value(), before);
+    assert!(undo.redo().unwrap());
+    assert_eq!(doc.get_deep_value(), after);
+    assert_eq!(
+        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before,
+        0,
+        "a retreat to a critical target must not rebuild the list trackers"
+    );
+}
+
+#[test]
+fn retreat_over_a_delete_below_the_base_rebuilds() {
+    use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
+    use crate::UndoManager;
+
+    let doc = LoroDoc::new_auto_commit();
+    doc.set_peer_id(1).unwrap();
+    let list = doc.get_list("l");
+    let movable = doc.get_movable_list("m");
+    for i in 0..4 {
+        list.insert(i, i as i64).unwrap();
+        movable.insert(i, i as i64).unwrap();
+    }
+    doc.commit_then_renew();
+    let undo = UndoManager::new(&doc);
+    undo.set_merge_interval(0);
+    let before = doc.get_deep_value();
+
+    list.delete(1, 2).unwrap();
+    movable.mov(0, 3).unwrap();
+    movable.delete(1, 1).unwrap();
+    doc.commit_then_renew();
+    let after = doc.get_deep_value();
+
+    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    assert!(undo.undo().unwrap());
+    assert_eq!(doc.get_deep_value(), before);
+    assert!(
+        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before >= 2,
+        "both trackers deleted below-base content and must be rebuilt"
+    );
+    assert!(undo.redo().unwrap());
+    assert_eq!(doc.get_deep_value(), after);
+}
+
+#[test]
+fn randomized_undo_redo_of_list_edits_restores_every_state() {
+    use crate::UndoManager;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+
+    for seed in 0..8u64 {
+        let mut rng = Lcg(seed);
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let list = doc.get_list("l");
+        let movable = doc.get_movable_list("m");
+        list.insert(0, "seed").unwrap();
+        movable.insert(0, "seed").unwrap();
+        doc.commit_then_renew();
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(1000);
+        let mut states = vec![doc.get_deep_value()];
+        for step in 0..60 {
+            for _ in 0..1 + rng.below(4) {
+                let n = list.len();
+                match rng.below(3) {
+                    0 if n > 0 => list.delete(rng.below(n), 1).unwrap(),
+                    _ => list.insert(rng.below(n + 1), step as i64).unwrap(),
+                }
+                let n = movable.len();
+                match rng.below(5) {
+                    0 if n > 0 => movable.delete(rng.below(n), 1).unwrap(),
+                    1 if n > 1 => movable.mov(rng.below(n), rng.below(n)).unwrap(),
+                    2 if n > 0 => movable.set(rng.below(n), -(step as i64)).unwrap(),
+                    _ => movable.insert(rng.below(n + 1), step as i64).unwrap(),
+                }
+            }
+            doc.commit_then_renew();
+            states.push(doc.get_deep_value());
+        }
+
+        for state in states.iter().rev().skip(1) {
+            assert!(undo.undo().unwrap(), "seed {seed}");
+            assert_eq!(&doc.get_deep_value(), state, "seed {seed}");
+        }
+        for state in states.iter().skip(1) {
+            assert!(undo.redo().unwrap());
+            assert_eq!(&doc.get_deep_value(), state, "seed {seed}");
+        }
+    }
 }

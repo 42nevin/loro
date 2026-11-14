@@ -6,15 +6,18 @@ mod shallow_snapshot;
 pub(crate) mod value;
 pub(crate) mod value_register;
 pub(crate) use outdated_encode_reordered::{
-    decode_op, encode_op, get_op_prop, EncodedDeleteStartId, IterableEncodedDeleteStartId,
+    decode_op, encode_op, get_op_prop, DecodedBlockBuffers, EncodedDeleteStartId,
+    IterableEncodedDeleteStartId,
 };
 use outdated_encode_reordered::{import_changes_to_oplog, ImportChangesResult};
 pub(crate) use value::OwnedValue;
 
 use crate::change::Change;
+use crate::oplog::ImportedValues;
 use crate::version::{Frontiers, VersionRange};
 use crate::LoroDoc;
 use crate::{oplog::OpLog, LoroError, VersionVector};
+use bytes::Bytes;
 use loro_common::{IdSpan, InternalString, LoroEncodeError, LoroResult, ID};
 use num_traits::{FromPrimitive, ToPrimitive};
 use std::borrow::Cow;
@@ -23,6 +26,8 @@ use std::borrow::Cow;
 ///
 /// Loro CRDT internally consists of two parts: document history and current document state.
 /// The export modes offer various options to meet different requirements.
+/// These modes do not include remote changes waiting for missing dependencies.
+/// Persist those separately with [`LoroDoc::export_pending_updates`].
 ///
 /// - CRDT property: Documents maintain consistent states when they receive the same set of updates.
 /// - In real-time collaboration, peers typically only need to synchronize updates
@@ -230,12 +235,53 @@ pub struct ImportStatus {
     pub pending: Option<VersionRange>,
 }
 
+/// What happened to one blob of [`LoroDoc::import_batch_detailed`](crate::LoroDoc::import_batch_detailed).
+#[derive(Debug, PartialEq)]
+pub enum ImportBlobOutcome {
+    /// The blob was imported, and its changes are in the document.
+    ///
+    /// This is the status its import returned at its turn in the batch. Changes in
+    /// `pending` wait for a dependency, which a later blob of the same batch may have
+    /// brought: the status of that blob then counts them in its `success`.
+    Imported(ImportStatus),
+    /// The blob failed on its own, and the other blobs were imported without it.
+    ///
+    /// Conflicting ids ([`LoroError::UsedOpID`]), bytes that do not decode and a bad
+    /// checksum are found before anything of the blob is applied.
+    Failed(LoroError),
+    /// The blob imported, but the closing checkout of the batch failed and the whole
+    /// batch was rolled back, so nothing of this blob is in the document.
+    ///
+    /// The error is in [`ImportBatchDetail::rollback_error`]. The checkout checks the
+    /// batch as a whole and cannot say which blob it rejected.
+    RolledBack,
+}
+
+/// The result of [`LoroDoc::import_batch_detailed`](crate::LoroDoc::import_batch_detailed).
+#[derive(Debug, PartialEq)]
+pub struct ImportBatchDetail {
+    /// One outcome per blob, in the order the blobs were passed.
+    pub blobs: Vec<ImportBlobOutcome>,
+    /// The batch as a whole: `success` is everything its blobs imported, and `pending`
+    /// is everything the document still waits for when the batch ends, updates
+    /// parked before the batch included.
+    pub status: ImportStatus,
+    /// The error of the closing checkout, when it failed and the whole batch was
+    /// rolled back. The document is then as it was before the call, no blob is
+    /// [`ImportBlobOutcome::Imported`], and `status.success` is empty.
+    pub rollback_error: Option<LoroError>,
+}
+
 pub(crate) fn decode_oplog(
     oplog: &mut OpLog,
     parsed: ParsedHeaderAndBody,
+    values: ImportedValues,
 ) -> Result<ImportStatus, LoroError> {
-    let changes = decode_oplog_changes(oplog, parsed)?;
-    let result = apply_decoded_changes_to_oplog(oplog, changes);
+    let changes = decode_oplog_changes(oplog, parsed, values)?;
+    // Outdated decoders do not go through `import_changes_and_apply`. Compare
+    // here so a restored outdated import still honors the caller's mode.
+    let changes = oplog.check_and_trim_known_part_of_changes(changes, values)?;
+    let result = apply_decoded_changes_to_oplog(oplog, changes)?;
     if result.has_deps_before_shallow_root {
         return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
     }
@@ -246,13 +292,14 @@ pub(crate) fn decode_oplog(
 pub(crate) fn decode_oplog_changes(
     oplog: &mut OpLog,
     parsed: ParsedHeaderAndBody,
+    values: ImportedValues,
 ) -> Result<Vec<Change>, LoroError> {
     let ParsedHeaderAndBody { mode, body, .. } = parsed;
     match mode {
         EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
             Err(LoroError::ImportUnsupportedEncodingMode)
         }
-        EncodeMode::FastSnapshot => fast_snapshot::decode_oplog(oplog, body),
+        EncodeMode::FastSnapshot => fast_snapshot::decode_oplog(oplog, body, values),
         EncodeMode::FastUpdates => fast_snapshot::decode_updates(oplog, body.to_vec().into()),
         EncodeMode::Auto => unreachable!(),
     }
@@ -266,28 +313,30 @@ pub(crate) struct ApplyDecodedChangesResult {
 pub(crate) fn apply_decoded_changes_to_oplog(
     oplog: &mut OpLog,
     changes: Vec<Change>,
-) -> ApplyDecodedChangesResult {
+) -> LoroResult<ApplyDecodedChangesResult> {
     let ImportChangesResult {
         mut imported,
         latest_ids,
         pending_changes,
         changes_that_have_deps_before_shallow_root,
-    } = import_changes_to_oplog(changes, oplog);
+    } = import_changes_to_oplog(changes, oplog)?;
 
     // TODO: PERF: should we use hashmap to filter latest_ids with the same peer first?
-    oplog.try_apply_pending(latest_ids, Some(&mut imported));
+    let dropped_trimmed = oplog.try_apply_pending(latest_ids, Some(&mut imported))?;
     // Applying previously parked pending ops can unlock deps of `pending_changes`.
     // Those are applied here (and counted in `imported`); only still-blocked ones
     // remain in the returned pending range.
-    let pending =
-        oplog.import_unknown_lamport_pending_changes(pending_changes, Some(&mut imported));
-    ApplyDecodedChangesResult {
+    let (pending, dropped_unknown) =
+        oplog.import_unknown_lamport_pending_changes(pending_changes, Some(&mut imported))?;
+    Ok(ApplyDecodedChangesResult {
         status: ImportStatus {
             success: imported,
             pending: (!pending.is_empty()).then_some(pending),
         },
-        has_deps_before_shallow_root: !changes_that_have_deps_before_shallow_root.is_empty(),
-    }
+        has_deps_before_shallow_root: !changes_that_have_deps_before_shallow_root.is_empty()
+            || dropped_trimmed
+            || dropped_unknown,
+    })
 }
 
 pub(crate) struct ParsedHeaderAndBody<'a> {
@@ -402,6 +451,26 @@ pub(crate) fn export_fast_updates(doc: &LoroDoc, vv: &VersionVector) -> Vec<u8> 
     .unwrap()
 }
 
+pub(crate) fn export_pending_updates(oplog: &OpLog) -> Result<Option<Vec<u8>>, LoroEncodeError> {
+    let changes = oplog.pending_changes.export_changes(oplog.vv())?;
+    if changes.is_empty() {
+        return Ok(None);
+    }
+
+    encode_with(EncodeMode::FastUpdates, &mut |ans| {
+        // A singleton block needs neither continuous history nor a DAG-resolved
+        // Lamport. Never insert these incomplete changes into a ChangeStore.
+        for change in &changes {
+            let bytes =
+                crate::oplog::encode_change_block(std::slice::from_ref(change), &oplog.arena);
+            leb128::write::unsigned(ans, bytes.len() as u64).unwrap();
+            ans.extend_from_slice(&bytes);
+        }
+        Ok(())
+    })
+    .map(Some)
+}
+
 pub(crate) fn export_fast_updates_in_range(oplog: &OpLog, spans: &[IdSpan]) -> Vec<u8> {
     encode_with(EncodeMode::FastUpdates, &mut |ans| {
         fast_snapshot::encode_updates_in_range(oplog, spans, ans);
@@ -441,7 +510,7 @@ pub(crate) fn export_state_only_snapshot(
     })
 }
 
-fn encode_with(
+pub(crate) fn encode_with(
     mode: EncodeMode,
     f: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), LoroEncodeError>,
 ) -> Result<Vec<u8>, LoroEncodeError> {
@@ -477,12 +546,25 @@ pub(crate) fn decode_snapshot(
     origin: InternalString,
 ) -> Result<ImportStatus, LoroError> {
     match mode {
+        EncodeMode::FastSnapshot => {
+            decode_snapshot_bytes(doc, mode, Bytes::copy_from_slice(body), origin)
+        }
+        // Unsupported modes must be rejected before allocating a copy of the body.
+        _ => decode_snapshot_bytes(doc, mode, Bytes::new(), origin),
+    }
+}
+
+pub(crate) fn decode_snapshot_bytes(
+    doc: &LoroDoc,
+    mode: EncodeMode,
+    body: Bytes,
+    origin: InternalString,
+) -> Result<ImportStatus, LoroError> {
+    match mode {
         EncodeMode::OutdatedSnapshot => {
             return Err(LoroError::ImportUnsupportedEncodingMode);
         }
-        EncodeMode::FastSnapshot => {
-            fast_snapshot::decode_snapshot(doc, body.to_vec().into(), origin)?
-        }
+        EncodeMode::FastSnapshot => fast_snapshot::decode_snapshot(doc, body, origin)?,
         _ => {
             return Err(LoroError::DecodeError(
                 format!("Invalid snapshot encoding mode: {mode:?}").into_boxed_str(),

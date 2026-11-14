@@ -2,6 +2,10 @@
 #![allow(clippy::uninlined_format_args)]
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
+/// Re-export of the [`bytes`](https://docs.rs/bytes) crate used by
+/// [`LoroDoc::from_snapshot_bytes`], so callers can build a matching
+/// [`bytes::Bytes`] without depending on a compatible `bytes` version themselves.
+pub use bytes;
 use event::DiffBatch;
 use event::{DiffEvent, Subscriber};
 pub use loro_common::InternalString;
@@ -13,7 +17,7 @@ pub use loro_internal::cursor::CannotFindRelativePosition;
 use loro_internal::cursor::Cursor;
 use loro_internal::cursor::PosQueryResult;
 use loro_internal::cursor::Side;
-pub use loro_internal::encoding::ImportStatus;
+pub use loro_internal::encoding::{ImportBatchDetail, ImportBlobOutcome, ImportStatus};
 use loro_internal::handler::{HandlerTrait, ValueOrHandler};
 pub use loro_internal::loro::ChangeTravelError;
 pub use loro_internal::pre_commit::{
@@ -95,6 +99,23 @@ pub use loro_internal::jsonpath::SubscribeJsonPathCallback;
 mod counter;
 #[cfg(feature = "counter")]
 pub use counter::LoroCounter;
+
+/// How overlapping op ids are compared during import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ImportHistoryMode {
+    /// Reject op-id reuse unless the overlapping ops are identical.
+    #[default]
+    Exact,
+    /// Accept only the equivalences JSON export/import is known to introduce:
+    /// I64/I64 or I64/Double that match as f64 when at least one integer is outside ±2^53;
+    /// Binary vs a same-length list of I64/Double bytes;
+    /// non-finite Double vs Null;
+    /// a string that parses as a Loro container marker vs any Container (peer compression can rewrite the peer, so the id is not compared);
+    /// unknown payloads skipped.
+    /// Finite doubles still use ==. Distinct ops that merely look like these conversions are accepted; callers must opt in.
+    JsonLossy,
+}
 
 /// `LoroDoc` is the entry for the whole document.
 /// When it's dropped, all the associated [`Container`]s will be invalidated.
@@ -179,6 +200,28 @@ impl LoroDoc {
         self.doc.config()
     }
 
+    /// Maximum number of lazily loaded container values retained by handler reads.
+    /// The default is 2048.
+    pub fn decoded_value_cache_limit(&self) -> usize {
+        self.doc.decoded_value_cache_limit()
+    }
+
+    /// Set how many lazily loaded container values handler reads may cache.
+    ///
+    /// The default is 2048. A larger finite limit trades memory for faster repeated
+    /// reads of large imported snapshots. Zero disables this cache. Lowering the
+    /// limit immediately evicts excess cached values without losing local edits.
+    ///
+    /// This counts cached values, not bytes or all document state: modified
+    /// containers and materialized tree state are outside this bound. Bulk reads
+    /// such as [`Self::get_deep_value`] do not populate this cache.
+    ///
+    /// The setting is local to this document, is copied independently by forks,
+    /// and is not encoded in snapshots or updates.
+    pub fn set_decoded_value_cache_limit(&self, limit: usize) {
+        self.doc.set_decoded_value_cache_limit(limit);
+    }
+
     /// Get `Change` at the given id.
     ///
     /// `Change` is a grouped continuous operations that share the same id, timestamp, commit message.
@@ -195,6 +238,11 @@ impl LoroDoc {
     pub fn get_change(&self, id: ID) -> Option<ChangeMeta> {
         let change = self.doc.oplog().lock().get_change_at(id)?;
         Some(ChangeMeta::from_change(&change))
+    }
+
+    /// Reads change metadata, reporting unreadable history instead of an absent change.
+    pub fn try_get_change(&self, id: ID) -> LoroResult<Option<ChangeMeta>> {
+        self.doc.try_get_change(id)
     }
 
     /// Decodes the metadata for an imported blob from the provided bytes.
@@ -248,7 +296,10 @@ impl LoroDoc {
     /// # Important Notes:
     ///
     /// - This mode uses a different PeerID for each checkout.
-    /// - Ensure no concurrent operations share the same PeerID if set manually.
+    /// - Ensure no concurrent operations share the same PeerID if set manually. While
+    ///   the PeerID has ops after the current version, writes return
+    ///   [`LoroError::ConcurrentOpsWithSamePeerID`]; use another PeerID or check out
+    ///   another version to write again.
     /// - Importing does not affect the document's state or version; changes are
     ///   recorded in the [OpLog] only. Call `checkout` to apply changes.
     ///
@@ -268,7 +319,7 @@ impl LoroDoc {
     /// doc.set_detached_editing(true);
     /// doc.get_text("t").insert(0, "old").unwrap();
     /// // Later, re-attach to see latest again
-    /// doc.attach();
+    /// doc.try_attach().unwrap();
     /// ```
     #[inline]
     pub fn set_detached_editing(&self, enable: bool) {
@@ -283,7 +334,10 @@ impl LoroDoc {
     /// # Important Notes:
     ///
     /// - This mode uses a different PeerID for each checkout.
-    /// - Ensure no concurrent operations share the same PeerID if set manually.
+    /// - Ensure no concurrent operations share the same PeerID if set manually. While
+    ///   the PeerID has ops after the current version, writes return
+    ///   [`LoroError::ConcurrentOpsWithSamePeerID`]; use another PeerID or check out
+    ///   another version to write again.
     /// - Importing does not affect the document's state or version; changes are
     ///   recorded in the [OpLog] only. Call `checkout` to apply changes.
     #[inline]
@@ -351,9 +405,25 @@ impl LoroDoc {
     /// > Being `detached` implies that the `DocState` is not synchronized with the latest version of the `OpLog`.
     /// > In a detached state, the document is not editable, and any `import` operations will be
     /// > recorded in the `OpLog` without being applied to the `DocState`.
+    ///
+    /// # Panics
+    ///
+    /// When the latest version cannot be checked out, once no lock is held, so the doc
+    /// stays usable. Use [`try_attach`](Self::try_attach), which returns the error.
     #[inline]
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `try_attach`, which returns the error instead of panicking"
+    )]
     pub fn attach(&self) {
         self.doc.attach()
+    }
+
+    /// Attach the document state to the latest known version, as
+    /// [`try_checkout_to_latest`](Self::try_checkout_to_latest).
+    #[inline]
+    pub fn try_attach(&self) -> LoroResult<()> {
+        self.doc.try_attach()
     }
 
     /// Checkout the `DocState` to a specific version.
@@ -363,9 +433,13 @@ impl LoroDoc {
     /// In a detached state, the document is not editable, and any `import` operations will be
     /// recorded in the `OpLog` without being applied to the `DocState`.
     ///
-    /// You should call `attach` (or `checkout_to_latest`) to reattach the `DocState` to the latest version of `OpLog`.
+    /// You should call [`try_attach`](Self::try_attach) (or [`try_checkout_to_latest`](Self::try_checkout_to_latest))
+    /// to reattach the `DocState` to the latest version of `OpLog`.
     /// If you need to edit while detached, enable [`set_detached_editing(true)`], but note it uses a different
     /// PeerID per checkout.
+    ///
+    /// Returns [`LoroError::TransactionError`] while a transaction opened through
+    /// [`inner`](Self::inner) is still uncommitted.
     #[inline]
     pub fn checkout(&self, frontiers: &Frontiers) -> LoroResult<()> {
         self.doc.checkout(frontiers)
@@ -379,9 +453,31 @@ impl LoroDoc {
     /// > recorded in the `OpLog` without being applied to the `DocState`.
     ///
     /// This has the same effect as `attach`.
+    ///
+    /// # Panics
+    ///
+    /// When the latest version cannot be checked out, once no lock is held, so the doc
+    /// stays usable. Use [`try_checkout_to_latest`](Self::try_checkout_to_latest), which
+    /// returns the error.
     #[inline]
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `try_checkout_to_latest`, which returns the error instead of panicking"
+    )]
     pub fn checkout_to_latest(&self) {
         self.doc.checkout_to_latest()
+    }
+
+    /// Checkout the `DocState` to the latest version and attach it.
+    ///
+    /// A detached import does not check ops against the state, so the op log can hold
+    /// history the state rejects, such as a list insert past the end from a forged
+    /// update. Checking it out then fails, and the doc stays detached at its version and
+    /// usable. It also fails while a transaction opened through [`inner`](Self::inner)
+    /// is uncommitted.
+    #[inline]
+    pub fn try_checkout_to_latest(&self) -> LoroResult<()> {
+        self.doc.try_checkout_to_latest()
     }
 
     /// Compare the frontiers with the current OpLog's version.
@@ -419,6 +515,25 @@ impl LoroDoc {
     /// The data can be in arbitrary order. The import result will be the same.
     /// Auto-commit: same as [`import`], this finalizes the current transaction first.
     ///
+    /// # Partial success
+    ///
+    /// A batch is not all-or-nothing. When a blob fails on its own, for example with
+    /// [`LoroError::UsedOpID`] or bytes that do not decode, the other blobs are still
+    /// imported and stay in the document, including a dependency that lets pending
+    /// updates apply. The batch then returns the error of one failed blob. So an `Err`
+    /// does not mean that nothing was applied, and it does not say which blob failed.
+    /// Use [`import_batch_detailed`](Self::import_batch_detailed) to get the result of
+    /// each blob.
+    ///
+    /// An `Err` leaves the document unchanged only when the batch failed as a whole:
+    ///
+    /// - [`LoroError::ImportWhenInTxn`]: the call was refused before any blob was tried.
+    /// - A blob whose metadata does not decode
+    ///   ([`decode_import_blob_meta`](Self::decode_import_blob_meta)) fails the batch
+    ///   before anything is imported.
+    /// - The closing checkout, which applies the batch to the state, failed and rolled
+    ///   the whole batch back.
+    ///
     /// # Example
     /// ```
     /// use loro::{LoroDoc, ExportMode};
@@ -435,6 +550,101 @@ impl LoroDoc {
     #[inline]
     pub fn import_batch(&self, bytes: &[Vec<u8>]) -> LoroResult<ImportStatus> {
         self.doc.import_batch(bytes)
+    }
+
+    /// Like [`import_batch`], with the same history mode as [`import_with_history_mode`].
+    ///
+    /// The existing [`import_batch`] signature stays exact.
+    #[inline]
+    pub fn import_batch_with_history_mode(
+        &self,
+        bytes: &[Vec<u8>],
+        mode: ImportHistoryMode,
+    ) -> LoroResult<ImportStatus> {
+        self.doc
+            .import_batch_with_history_mode(bytes, mode == ImportHistoryMode::JsonLossy)
+    }
+
+    /// Import a batch of updates/snapshot and report what happened to each blob.
+    ///
+    /// It imports as [`import_batch`](Self::import_batch) does: any order, one state
+    /// update and one event for the whole batch, and the same partial success. Where
+    /// `import_batch` returns the error of one blob, this returns an
+    /// [`ImportBatchDetail`]:
+    ///
+    /// - `blobs[i]` is the [`ImportBlobOutcome`] of `bytes[i]`:
+    ///   - `Imported(status)`: the blob is in the document. `status` is what its import
+    ///     returned at its turn. Its `pending` changes wait for a dependency, which a
+    ///     later blob of the same batch may have brought.
+    ///   - `Failed(error)`: the blob failed on its own, and the others were imported
+    ///     without it.
+    ///   - `RolledBack`: see below.
+    /// - `status` is the batch as a whole: `success` is everything its blobs imported,
+    ///   and `pending` is everything the document still waits for when the batch ends.
+    /// - `rollback_error` is `None` unless the whole batch was rolled back.
+    ///
+    /// # When the whole batch is rolled back
+    ///
+    /// The blobs of a batch reach the state together, in one closing checkout. When
+    /// the state rejects it, such as a list insert past the end from a forged update,
+    /// the whole batch is rolled back: the document is as it was before the call and
+    /// stays attached, and no event is emitted. Then:
+    ///
+    /// - `rollback_error` is `Some` with the error of that checkout,
+    /// - every blob that had imported is `RolledBack`, so no blob is `Imported`,
+    /// - a blob that failed on its own keeps its `Failed(error)`,
+    /// - `status.success` is empty.
+    ///
+    /// The checkout checks the batch as a whole and cannot say which blob it rejected.
+    /// To find it, import the `RolledBack` blobs one by one.
+    ///
+    /// # Errors
+    ///
+    /// `Err` means the call was refused and no blob was tried:
+    /// [`LoroError::ImportWhenInTxn`] while a transaction opened through
+    /// [`inner`](Self::inner) is uncommitted, or when called from an event or
+    /// pre-commit callback of this document. A blob that fails is not an `Err`.
+    ///
+    /// # Differences from `import_batch`
+    ///
+    /// - A blob whose metadata does not decode
+    ///   ([`decode_import_blob_meta`](Self::decode_import_blob_meta)) is `Failed`, and the
+    ///   others are imported. `import_batch` returns that error before it imports anything.
+    ///   When every blob fails this way, nothing is imported and the document is left as
+    ///   it was, including an uncommitted local change.
+    /// - A batch of one blob is a plain [`import`](Self::import) in both, which the
+    ///   state checks at once. Its failure is `Failed`, never a rollback.
+    /// - A detached document has no closing checkout, so nothing is rolled back there.
+    ///
+    /// # Example
+    /// ```
+    /// use loro::{ExportMode, ImportBlobOutcome, LoroDoc};
+    /// let a = LoroDoc::new();
+    /// a.get_text("t").insert(0, "A").unwrap();
+    /// let update = a.export(ExportMode::all_updates()).unwrap();
+    ///
+    /// let b = LoroDoc::new();
+    /// let detail = b.import_batch_detailed(&[update, b"not an update".to_vec()]).unwrap();
+    /// assert!(matches!(detail.blobs[0], ImportBlobOutcome::Imported(_)));
+    /// assert!(matches!(detail.blobs[1], ImportBlobOutcome::Failed(_)));
+    /// assert!(detail.rollback_error.is_none());
+    /// assert_eq!(b.get_text("t").to_string(), "A");
+    /// ```
+    #[inline]
+    pub fn import_batch_detailed(&self, bytes: &[Vec<u8>]) -> LoroResult<ImportBatchDetail> {
+        self.doc.import_batch_detailed(bytes)
+    }
+
+    /// Like [`import_batch_detailed`](Self::import_batch_detailed), with the same history
+    /// mode as [`import_with_history_mode`](Self::import_with_history_mode).
+    #[inline]
+    pub fn import_batch_detailed_with_history_mode(
+        &self,
+        bytes: &[Vec<u8>],
+        mode: ImportHistoryMode,
+    ) -> LoroResult<ImportBatchDetail> {
+        self.doc
+            .import_batch_detailed_with_history_mode(bytes, mode == ImportHistoryMode::JsonLossy)
     }
 
     /// Get a [Container] by container id.
@@ -696,7 +906,44 @@ impl LoroDoc {
         Ok(Self::_new(inner))
     }
 
-    /// Import data exported by [`LoroDoc::export`].
+    /// Create a new `LoroDoc` from a snapshot without copying it.
+    ///
+    /// The document retains shared ownership of `bytes`, allowing it to use an
+    /// owned buffer or memory-mapped snapshot without an additional full-buffer
+    /// copy. Container state is decoded lazily where possible.
+    ///
+    /// Import still scans the snapshot to verify its integrity, so a
+    /// memory-mapped snapshot is read during import even if its containers are
+    /// not accessed. Decoding may allocate additional memory.
+    ///
+    /// # Buffer lifetime
+    ///
+    /// The returned document may keep slices of `bytes` alive for its whole
+    /// lifetime, even after the containers stored there are deleted. Lazy reads trust bytes that were
+    /// checksum-verified during import, so the underlying memory must not
+    /// change while any slice is alive. When `bytes` wraps a memory-mapped
+    /// file, do not truncate or rewrite that file in place while the document
+    /// is alive (doing so can raise `SIGBUS` or corrupt reads, and Windows
+    /// refuses to replace a mapped file); write a new file and rename it over
+    /// the old path instead. To release the buffer, drop the document, or
+    /// export a snapshot and import it with [`LoroDoc::from_snapshot`].
+    ///
+    /// ```
+    /// use loro::{bytes::Bytes, ExportMode, LoroDoc};
+    ///
+    /// let doc = LoroDoc::new();
+    /// doc.get_text("text").insert(0, "Hello").unwrap();
+    /// let snapshot = Bytes::from(doc.export(ExportMode::Snapshot).unwrap());
+    /// let restored = LoroDoc::from_snapshot_bytes(snapshot).unwrap();
+    /// assert_eq!(restored.get_text("text").to_string(), "Hello");
+    /// ```
+    pub fn from_snapshot_bytes(bytes: bytes::Bytes) -> LoroResult<Self> {
+        let inner = InnerLoroDoc::from_snapshot_bytes(bytes)?;
+        inner.start_auto_commit();
+        Ok(Self::_new(inner))
+    }
+
+    /// Import data exported by [`LoroDoc::export`] or [`LoroDoc::export_pending_updates`].
     ///
     /// Use [`ExportMode::Snapshot`] for full-state snapshots, or
     /// [`ExportMode::all_updates`] / [`ExportMode::updates`] for updates.
@@ -717,6 +964,9 @@ impl LoroDoc {
     /// - Missing dependencies: check the returned [`ImportStatus`]. If `pending` is non-empty,
     ///   fetch those missing ranges (e.g., using `export(ExportMode::updates(&doc.oplog_vv()))`) and re-import.
     /// - Auto-commit: `import` finalizes the current transaction before applying incoming data.
+    /// - Reused peer ids: when `bytes` differ from this doc's ops with the same ids, the
+    ///   import returns [`LoroError::UsedOpID`] and changes nothing, even if it brings no
+    ///   new op. Repeating what this doc already has is a no-op.
     #[inline]
     pub fn import(&self, bytes: &[u8]) -> Result<ImportStatus, LoroError> {
         self.doc.import_with(bytes, "".into())
@@ -728,9 +978,30 @@ impl LoroDoc {
     /// for telemetry or filtering.
     /// Pitfalls:
     /// - Same as [`import`]: verify `ImportStatus.pending` and fetch dependencies if needed.
+    /// - Known-history comparison is [`ImportHistoryMode::Exact`]. Bytes that already
+    ///   passed through JSON need [`import_with_history_mode`].
     #[inline]
     pub fn import_with(&self, bytes: &[u8], origin: &str) -> Result<ImportStatus, LoroError> {
         self.doc.import_with(bytes, origin.into())
+    }
+
+    /// Import binary bytes, choosing how overlapping op ids are compared.
+    ///
+    /// [`import`] and [`import_with`] stay [`ImportHistoryMode::Exact`].
+    /// [`ImportHistoryMode::JsonLossy`] is for bytes whose values may have been
+    /// degraded by an earlier JSON hop. [`import_json_updates`] already uses that mode.
+    #[inline]
+    pub fn import_with_history_mode(
+        &self,
+        bytes: &[u8],
+        origin: &str,
+        mode: ImportHistoryMode,
+    ) -> Result<ImportStatus, LoroError> {
+        self.doc.import_with_history_mode(
+            bytes,
+            origin.into(),
+            mode == ImportHistoryMode::JsonLossy,
+        )
     }
 
     /// Import the json schema updates.
@@ -741,7 +1012,7 @@ impl LoroDoc {
     /// let a = LoroDoc::new();
     /// a.get_text("t").insert(0, "hi").unwrap();
     /// a.commit();
-    /// let json = a.export_json_updates(&VersionVector::default(), &a.oplog_vv());
+    /// let json = a.export_json_updates(&VersionVector::default(), &a.oplog_vv()).unwrap();
     ///
     /// let b = LoroDoc::new();
     /// b.import_json_updates(json).unwrap();
@@ -763,15 +1034,28 @@ impl LoroDoc {
     /// let doc = LoroDoc::new();
     /// let start = VersionVector::default();
     /// let end = doc.oplog_vv();
-    /// let json = doc.export_json_updates(&start, &end);
+    /// let json = doc.export_json_updates(&start, &end).unwrap();
     /// ```
+    ///
+    /// Returns [`LoroError::DecodeError`] when the range has to read a change
+    /// block that cannot be parsed.
     #[inline]
     pub fn export_json_updates(
         &self,
         start_vv: &VersionVector,
         end_vv: &VersionVector,
-    ) -> JsonSchema {
-        self.doc.export_json_updates(start_vv, end_vv, true)
+    ) -> LoroResult<JsonSchema> {
+        self.try_export_json_updates(start_vv, end_vv)
+    }
+
+    /// [`export_json_updates`](Self::export_json_updates).
+    #[inline]
+    pub fn try_export_json_updates(
+        &self,
+        start_vv: &VersionVector,
+        end_vv: &VersionVector,
+    ) -> LoroResult<JsonSchema> {
+        self.doc.try_export_json_updates(start_vv, end_vv, true)
     }
 
     /// Export the current state with json-string format of the document, without peer compression.
@@ -785,15 +1069,15 @@ impl LoroDoc {
     /// let doc = LoroDoc::new();
     /// let start = VersionVector::default();
     /// let end = doc.oplog_vv();
-    /// let json = doc.export_json_updates_without_peer_compression(&start, &end);
+    /// let json = doc.export_json_updates_without_peer_compression(&start, &end).unwrap();
     /// ```
     #[inline]
     pub fn export_json_updates_without_peer_compression(
         &self,
         start_vv: &VersionVector,
         end_vv: &VersionVector,
-    ) -> JsonSchema {
-        self.doc.export_json_updates(start_vv, end_vv, false)
+    ) -> LoroResult<JsonSchema> {
+        self.doc.try_export_json_updates(start_vv, end_vv, false)
     }
 
     /// Exports changes within the specified ID span to JSON schema format.
@@ -868,9 +1152,28 @@ impl LoroDoc {
     }
 
     /// Convert `VersionVector` into `Frontiers`
+    ///
+    /// Ops this doc does not have cannot be minimized, so the last id of every peer
+    /// is returned as it is, and using those frontiers reports them. Use
+    /// [`try_vv_to_frontiers`](Self::try_vv_to_frontiers) to get the error here.
     #[inline]
     pub fn vv_to_frontiers(&self, vv: &VersionVector) -> Frontiers {
         self.doc.vv_to_frontiers(vv)
+    }
+
+    /// Converts frontiers to a version vector, reporting unreadable history.
+    pub fn try_frontiers_to_vv(&self, frontiers: &Frontiers) -> LoroResult<Option<VersionVector>> {
+        self.doc.try_frontiers_to_vv(frontiers)
+    }
+
+    /// Converts a version vector to frontiers, reporting unreadable history.
+    pub fn try_vv_to_frontiers(&self, vv: &VersionVector) -> LoroResult<Frontiers> {
+        self.doc.try_vv_to_frontiers(vv)
+    }
+
+    /// Removes redundant frontiers, reporting unreadable history or an absent id.
+    pub fn try_minimize_frontiers(&self, frontiers: &Frontiers) -> LoroResult<Frontiers> {
+        self.doc.try_minimize_frontiers(frontiers)
     }
 
     /// Access the `OpLog`.
@@ -899,10 +1202,27 @@ impl LoroDoc {
         self.doc.oplog_vv()
     }
 
-    /// Get the `VersionVector` version of `DocState`
+    /// Get the `VersionVector` version of `DocState`.
+    ///
+    /// When the state is at the op-log frontiers this clones the cached op-log
+    /// version vector and does not parse change blocks. Otherwise it walks the
+    /// frontiers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the state's version cannot be resolved from the document history.
+    /// Use [`Self::try_state_vv`] to handle unreadable history as an error.
     #[inline]
     pub fn state_vv(&self) -> VersionVector {
         self.doc.state_vv()
+    }
+
+    /// Get the `VersionVector` version of `DocState`, returning an error if the
+    /// required history cannot be read or a state frontier is missing.
+    /// Unreadable history produces [`LoroError::DecodeError`].
+    #[inline]
+    pub fn try_state_vv(&self) -> LoroResult<VersionVector> {
+        self.doc.try_state_vv()
     }
 
     /// The doc only contains the history since this version
@@ -1247,6 +1567,16 @@ impl LoroDoc {
         self.doc.query_pos(cursor)
     }
 
+    /// [`get_cursor_pos`](Self::get_cursor_pos), preserving a decode error.
+    ///
+    /// [`get_cursor_pos`](Self::get_cursor_pos) maps an unreadable change block to
+    /// [`CannotFindRelativePosition::HistoryUnreadable`]. This method returns the
+    /// [`LoroError::DecodeError`] itself.
+    #[inline]
+    pub fn try_get_cursor_pos(&self, cursor: &Cursor) -> LoroResult<PosQueryResult> {
+        self.doc.try_get_cursor_pos(cursor)
+    }
+
     /// Get the inner LoroDoc ref.
     #[inline]
     pub fn inner(&self) -> &InnerLoroDoc {
@@ -1285,8 +1615,8 @@ impl LoroDoc {
     /// Export the document in the given mode.
     ///
     /// Common modes:
-    /// - [`ExportMode::Snapshot`]: full state + history
-    /// - [`ExportMode::all_updates()`]: all known ops
+    /// - [`ExportMode::Snapshot`]: full state + applied history
+    /// - [`ExportMode::all_updates()`]: all applied ops
     /// - [`ExportMode::updates(&VersionVector)`]: ops since a specific version
     /// - [`ExportMode::shallow_snapshot(..)`]: GC’d snapshot starting at frontiers
     /// - [`ExportMode::updates_in_range(..)`]: ops in specific ID spans
@@ -1295,6 +1625,8 @@ impl LoroDoc {
     /// - Auto-commit: `export` finalizes the current transaction before producing bytes.
     /// - Shallow snapshots: peers cannot import updates from before the shallow start.
     /// - Performance: exporting fresh snapshots periodically can reduce import time for new peers.
+    /// - Remote changes waiting for missing dependencies are excluded. Persist them
+    ///   separately with [`LoroDoc::export_pending_updates`].
     ///
     /// # Examples
     /// ```
@@ -1316,6 +1648,92 @@ impl LoroDoc {
     /// ```
     pub fn export(&self, mode: ExportMode) -> Result<Vec<u8>, LoroEncodeError> {
         self.doc.export(mode)
+    }
+
+    /// Export imported remote updates that are waiting for missing causal dependencies.
+    ///
+    /// These updates were received through the import APIs but cannot yet be
+    /// applied because causal predecessors are missing. They are distinct from
+    /// uncommitted local operations, which are excluded from this export.
+    /// Returns `Ok(None)` when no received remote operations remain pending, or
+    /// `Ok(Some(bytes))` in the ordinary updates format. The bytes are semantically
+    /// equivalent to the pending operations, not necessarily the original input blob.
+    ///
+    /// This method is read-only: it does not consume pending updates, commit a local
+    /// transaction, emit events, or advance the applied version vector/frontiers.
+    /// Ordinary snapshot/update exports through [`LoroDoc::export`] exclude remote
+    /// pending updates; a snapshot export still commits local edits as usual.
+    ///
+    /// # Persistence and limits
+    ///
+    /// Capture a normal snapshot and this pending sidecar while preventing document
+    /// mutations/imports: the two export calls do not form an atomic pair. Persist
+    /// or replace both as one consistent checkpoint (for example, one transaction
+    /// or versioned generation). If the new result is `None`, the new checkpoint
+    /// must remove or record the absence of any older pending sidecar; merely
+    /// skipping its write would retain stale data. Replace the previous checkpoint
+    /// only after both exports succeed; an export error is not `None`.
+    ///
+    /// Restore the snapshot first, then pass any sidecar bytes to ordinary
+    /// [`LoroDoc::import`]. Restored operations remain pending until their actual
+    /// missing dependencies are imported. This method neither fetches nor invents
+    /// predecessors that were never received from a remote peer.
+    ///
+    /// This API does not define or advance a transport cursor, nor establish that
+    /// a document is synced. `None` only describes this document's current remote
+    /// pending queue; it says nothing about updates that have not been received.
+    ///
+    /// # Example
+    /// ```
+    /// use loro::{ExportMode, LoroDoc};
+    ///
+    /// struct Checkpoint {
+    ///     snapshot: Vec<u8>,
+    ///     pending: Option<Vec<u8>>,
+    /// }
+    ///
+    /// let source = LoroDoc::new();
+    /// source.set_peer_id(1).unwrap();
+    /// let text = source.get_text("text");
+    /// text.insert(0, "base|").unwrap();
+    /// let base = source.export(ExportMode::Snapshot).unwrap();
+    /// let before_a = source.oplog_vv();
+    /// text.insert(5, "A").unwrap();
+    /// let a = source.export(ExportMode::updates(&before_a)).unwrap();
+    /// let before_b = source.oplog_vv();
+    /// text.insert(6, "B").unwrap();
+    /// let b = source.export(ExportMode::updates(&before_b)).unwrap();
+    ///
+    /// let receiver = LoroDoc::new();
+    /// receiver.import(&base).unwrap();
+    /// receiver.import(&b).unwrap(); // A has not arrived, so B stays pending.
+    /// // No document mutations/imports may interleave these two exports.
+    /// let mut saved = Checkpoint {
+    ///     snapshot: receiver.export(ExportMode::Snapshot).unwrap(),
+    ///     pending: receiver.export_pending_updates().unwrap(),
+    /// };
+    /// assert!(saved.pending.is_some());
+    /// // Persist both fields as one checkpoint in the application's storage.
+    ///
+    /// let restored = LoroDoc::new();
+    /// restored.import(&saved.snapshot).unwrap();
+    /// if let Some(bytes) = saved.pending.as_deref() {
+    ///     restored.import(bytes).unwrap();
+    /// }
+    /// assert_eq!(restored.get_text("text").to_string(), "base|");
+    /// assert!(restored.export_pending_updates().unwrap().is_some());
+    /// restored.import(&a).unwrap(); // The actual missing dependency arrives.
+    /// assert_eq!(restored.get_text("text").to_string(), "base|AB");
+    ///
+    /// // Replace the stored checkpoint, including clearing its older sidecar.
+    /// saved = Checkpoint {
+    ///     snapshot: restored.export(ExportMode::Snapshot).unwrap(),
+    ///     pending: restored.export_pending_updates().unwrap(),
+    /// };
+    /// assert!(saved.pending.is_none());
+    /// ```
+    pub fn export_pending_updates(&self) -> Result<Option<Vec<u8>>, LoroEncodeError> {
+        self.doc.export_pending_updates()
     }
 
     /// Analyze the container info of the doc
@@ -1370,6 +1788,31 @@ impl LoroDoc {
         self.doc
             .jsonpath(path)
             .map(|vec| vec.into_iter().map(ValueOrContainer::from).collect())
+    }
+
+    /// Evaluate a previously parsed JSONPath query against the current document.
+    ///
+    /// Parse once with [`jsonpath::ParsedJsonPath::parse`] when executing the same
+    /// query repeatedly. The query retains syntax only: it can be reused across
+    /// documents and observes their current values on every call. Results retain
+    /// the same ordering and duplicates as [`Self::jsonpath`].
+    ///
+    /// ```
+    /// use loro::{jsonpath::ParsedJsonPath, LoroDoc};
+    ///
+    /// let query = ParsedJsonPath::parse("$.users.alice").unwrap();
+    /// let doc = LoroDoc::new();
+    /// doc.get_map("users").insert("alice", 30).unwrap();
+    /// assert_eq!(doc.jsonpath_parsed(&query).len(), 1);
+    /// ```
+    #[inline]
+    #[cfg(feature = "jsonpath")]
+    pub fn jsonpath_parsed(&self, query: &jsonpath::ParsedJsonPath) -> Vec<ValueOrContainer> {
+        self.doc
+            .jsonpath_parsed(query)
+            .into_iter()
+            .map(ValueOrContainer::from)
+            .collect()
     }
 
     /// Subscribe to updates that might affect the given JSONPath query.
@@ -1449,9 +1892,40 @@ impl LoroDoc {
     /// let spans = doc.find_id_spans_between(&a, &b);
     /// assert!(!spans.forward.is_empty());
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// When a version is not in this doc, or is before its shallow root. The doc
+    /// stays usable. Use [`try_find_id_spans_between`](Self::try_find_id_spans_between)
+    /// for such input.
     #[inline]
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `try_find_id_spans_between`, which returns the error instead of panicking"
+    )]
     pub fn find_id_spans_between(&self, from: &Frontiers, to: &Frontiers) -> VersionVectorDiff {
         self.doc.find_id_spans_between(from, to)
+    }
+
+    /// Finds operation spans between versions, reporting unreadable history, a version
+    /// that is not in this doc, or one before its shallow root.
+    ///
+    /// Retained suffix queries on a shallow document do not require the pruned history.
+    pub fn try_find_id_spans_between(
+        &self,
+        from: &Frontiers,
+        to: &Frontiers,
+    ) -> LoroResult<VersionVectorDiff> {
+        self.doc.try_find_id_spans_between(from, to)
+    }
+
+    /// Gets modified container IDs, reporting unreadable history.
+    pub fn try_get_changed_containers_in(
+        &self,
+        id: ID,
+        len: usize,
+    ) -> LoroResult<FxHashSet<ContainerID>> {
+        self.doc.try_get_changed_containers_in(id, len)
     }
 
     /// Revert the current document state back to the target version
@@ -2039,6 +2513,9 @@ impl Default for LoroList {
 /// child's state remains addressable by its deterministic id. Calling the same
 /// `ensure_mergeable_*` method again writes the ref back and resurfaces the
 /// preserved child state.
+/// Undoing the key's deletion also restores this identity, provided the parent
+/// map keeps its identity. See [`UndoManager`] for the difference from regular
+/// child containers and for entity modeling recommendations.
 ///
 /// # Example
 /// ```
@@ -2597,6 +3074,9 @@ impl LoroText {
     /// assert_eq!(text.to_string(), "Hello World");
     /// ```
     ///
+    /// Returns [`UpdateTimeoutError::Timeout`] when `options.timeout_ms` passes, and
+    /// [`UpdateTimeoutError::Loro`] with the error of the edit when it cannot be
+    /// applied, for example because the container is deleted.
     pub fn update(&self, text: &str, options: UpdateOptions) -> Result<(), UpdateTimeoutError> {
         self.handler.update(text, options)
     }
@@ -2604,6 +3084,7 @@ impl LoroText {
     /// Update the current text based on the provided text.
     ///
     /// This update calculation is line-based, which will be more efficient but less precise.
+    /// Errors are the same as [`update`](Self::update).
     pub fn update_by_line(
         &self,
         text: &str,
@@ -3615,6 +4096,76 @@ impl LoroMovableList {
     pub fn get_last_editor_at(&self, pos: usize) -> Option<PeerID> {
         self.handler.get_last_editor_at(pos)
     }
+
+    /// Id of the element currently visible at `index`.
+    ///
+    /// The id is the [`IdLp`] of the op that inserted the element
+    /// (`L{lamport}@{peer}`). [`mov`](Self::mov) and [`set`](Self::set) do not
+    /// change it, so the same element keeps one id after it moves and after
+    /// concurrent moves converge.
+    ///
+    /// This is not the slot id a cursor anchors. [`get_cursor`](Self::get_cursor)
+    /// anchors the list item at a position (`{ peer, counter }`).
+    /// [`LoroList::get_id_at`] returns that same kind of slot id for a list.
+    /// A move allocates a new list item and leaves this element id in place.
+    ///
+    /// The result is taken from the document state at its current version:
+    ///
+    /// - After [`LoroDoc::checkout`], or while the document is
+    ///   [detached](LoroDoc::detach), the ids are the elements visible at
+    ///   that version. Imports into a detached document stay in the oplog
+    ///   until the state is attached again.
+    /// - A document loaded from [`ExportMode::state_only`] or a shallow
+    ///   snapshot returns the ids stored for the elements visible in that
+    ///   state, including when the insert op is no longer in the oplog.
+    /// - A container created with [`new`](Self::new) and not inserted into a
+    ///   document has no ops, so every index returns `None`.
+    ///
+    /// An index past the last visible element returns `None`. This method does
+    /// not panic.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use loro::LoroDoc;
+    ///
+    /// let doc = LoroDoc::new();
+    /// let list = doc.get_movable_list("ml");
+    /// list.push("a").unwrap();
+    /// list.push("b").unwrap();
+    /// let id = list.get_elem_id_at(0).unwrap();
+    /// list.mov(0, 1).unwrap();
+    /// assert_eq!(list.get_elem_id_at(1), Some(id));
+    /// assert_eq!(list.get_index_of_elem_id(id), Some(1));
+    /// assert_eq!(list.get_elem_ids()[1], id);
+    /// assert_eq!(list.get_elem_id_at(2), None);
+    /// ```
+    pub fn get_elem_id_at(&self, index: usize) -> Option<IdLp> {
+        self.handler.get_elem_id_at(index)
+    }
+
+    /// User index of the visible element `id`, if the current state contains it.
+    ///
+    /// See [`get_elem_id_at`](Self::get_elem_id_at) for which version's elements
+    /// are visible. An unknown id, the id of an element that is deleted at this
+    /// version, and an id with `lamport == u32::MAX` return `None`. This
+    /// method does not panic. `id` is an element id, not the slot id from
+    /// [`get_cursor`](Self::get_cursor) or [`LoroList::get_id_at`].
+    pub fn get_index_of_elem_id(&self, id: IdLp) -> Option<usize> {
+        self.handler.get_index_of_elem_id(id)
+    }
+
+    /// Element ids of the values visible in the current state, in user order.
+    ///
+    /// `get_elem_ids()[i]` is `get_elem_id_at(i)` for every in-range `i`. See
+    /// [`get_elem_id_at`](Self::get_elem_id_at) for checkout, detached documents,
+    /// state-only snapshots, and shallow documents. A detached container
+    /// returns an empty vector. This method does not panic. These are element
+    /// ids, not the slot ids [`get_cursor`](Self::get_cursor) anchors or
+    /// [`LoroList::get_id_at`] returns.
+    pub fn get_elem_ids(&self) -> Vec<IdLp> {
+        self.handler.get_elem_ids()
+    }
 }
 
 impl Default for LoroMovableList {
@@ -3902,10 +4453,35 @@ impl ValueOrContainer {
 ///
 /// Notes & pitfalls:
 /// - Local-only: undo/redo affects only local operations from the bound peer; it does not revert
-///   remote edits. For global rollback, use time travel (`checkout`/`revert_to`).
+///   remote operations. Restoring a deleted child can change which content is visible (see below).
+///   For global rollback, use time travel (`checkout`/`revert_to`).
 /// - Peer identity: keep the `peer_id` stable while an `UndoManager` is in use. Changing peer IDs
 ///   can disrupt undo grouping/semantics.
 /// - Grouping: you may want to tune the merge interval and exclude origins to group related edits.
+///
+/// # Undoing deletion of a map child
+///
+/// For a regular child created with [`LoroMap::insert_container`], undo reconstructs
+/// the deleted content in a **new container with a new ID**. Handles and IDs obtained
+/// before deletion still refer to the original child. Concurrent remote edits to that
+/// original child are not redirected to the reconstructed child, whether imported
+/// before or after undo. For example, if the deleted child held `{"base": 1}` and a
+/// remote peer adds `"remote": 2` to its original ID, the restored visible child holds
+/// only `{"base": 1}`. The remote operation still belongs to the original container.
+/// The undo manager's ID remapping is used for undo/redo, not for incoming CRDT operations.
+///
+/// For a mergeable child created with [`LoroMap::ensure_mergeable_map`] or another
+/// `ensure_mergeable_*` method, undoing the key's deletion restores the marker for the
+/// **same parent/key/type identity**. Retained state, including concurrent edits to
+/// that child, becomes visible again in either import order. This requires the parent
+/// map to keep its ID: reconstructing a regular ancestor also changes the IDs of its
+/// mergeable descendants.
+///
+/// Use mergeable children when the same map slot represents the same logical entity.
+/// Reusing that parent/key/type resurfaces retained state; it does not create an empty
+/// replacement. For distinct entity lifetimes, use distinct entity keys. If deletion
+/// must be undoable without changing identity, keep the entity's container attached
+/// and undo a visibility or `deleted` field instead of removing the container's map key.
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct UndoManager(InnerUndoManager);
@@ -3920,6 +4496,15 @@ impl UndoManager {
 
     /// Undo the last change made by the peer.
     ///
+    /// Consumes at most one history item, as defined by grouping and the merge
+    /// interval. Returns whether local operations were generated. An item that
+    /// has become a no-op is consumed and returns `Ok(false)` without undoing
+    /// earlier items. Use [`Self::can_undo`] to check whether history remains.
+    ///
+    /// An application error rolls back the inverse and preserves the item for
+    /// retry, without emitting events or changing either stack. Pending user
+    /// edits are checkpointed before the attempt.
+    ///
     /// Returns `Err(LoroError::ArgErr)` without changing the doc if the step
     /// would have to recreate a container of a type unknown to this version
     /// (written by a newer Loro). That step is dropped and its edits stay; the
@@ -3930,6 +4515,13 @@ impl UndoManager {
     }
 
     /// Redo the last change made by the peer.
+    ///
+    /// Consumes at most one history item, including a no-op. Returns whether
+    /// local operations were generated; `Ok(false)` does not imply the redo
+    /// stack is empty. See [`Self::can_redo`].
+    ///
+    /// Application errors roll back and preserve the item for retry, as in
+    /// [`Self::undo`].
     ///
     /// Fails like [`UndoManager::undo`] on steps that would recreate a
     /// container of an unknown type.

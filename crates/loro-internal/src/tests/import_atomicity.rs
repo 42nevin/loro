@@ -16,6 +16,165 @@ fn pending_len(doc: &LoroDoc) -> usize {
     doc.oplog().lock().pending_changes_len()
 }
 
+#[test]
+fn import_batch_snapshot_keeps_untouched_state_lazy() {
+    use crate::HandlerTrait;
+    let source = LoroDoc::new_auto_commit();
+    source.set_peer_id(1).unwrap();
+    for i in 0..64 {
+        source
+            .get_text(format!("text-{i}"))
+            .insert_unicode(0, "snapshot text")
+            .unwrap();
+    }
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let vv = source.oplog_vv();
+    source
+        .get_text("text-0")
+        .insert_unicode(0, "edit ")
+        .unwrap();
+    let update = source.export(ExportMode::updates(&vv)).unwrap();
+
+    let split = LoroDoc::new();
+    split.import(&snapshot).unwrap();
+    split.import(&update).unwrap();
+    let batch = LoroDoc::new();
+    // Sorting must still put the full snapshot first.
+    let status = batch.import_batch(&[update, snapshot]).unwrap();
+    assert!(status.pending.is_none());
+    assert_eq!(
+        status.success,
+        crate::version::VersionRange::from_vv(&source.oplog_vv())
+    );
+    for doc in [&split, &batch] {
+        let untouched = doc.get_text("text-63").idx();
+        assert!(
+            !doc.app_state().lock().store.has_decoded_state(untouched),
+            "snapshot bootstrap must not replay untouched container state"
+        );
+    }
+    assert_eq!(batch.oplog_vv(), split.oplog_vv());
+    assert_eq!(batch.state_frontiers(), split.state_frontiers());
+    assert_eq!(batch.get_deep_value(), split.get_deep_value());
+}
+
+#[test]
+fn import_batch_snapshot_checkout_failure_resets_state_and_history() {
+    let source = LoroDoc::new_auto_commit();
+    source
+        .get_text("text")
+        .insert_unicode(0, "snapshot")
+        .unwrap();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let target = LoroDoc::new_auto_commit();
+    // Existing handles and subscriptions must remain usable after rollback.
+    let text = target.get_text("text");
+    let before = target.get_deep_value();
+    let events = Arc::new(AtomicUsize::new(0));
+    let counter = events.clone();
+    let _sub = target.subscribe_root(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    let err = target
+        .import_batch(&[snapshot.clone(), malformed_binary_update(91)])
+        .unwrap_err();
+    assert!(err.to_string().contains("list diff"), "{err:?}");
+    assert!(!target.is_detached());
+    assert!(!target.oplog().lock().batch_importing);
+    assert_eq!(target.oplog_vv(), VersionVector::default());
+    assert_eq!(target.state_frontiers(), Frontiers::default());
+    assert_eq!(target.get_deep_value(), before);
+    assert_eq!(pending_len(&target), 0);
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert!(target.drop_pending_events().is_empty());
+    text.insert_unicode(0, "still usable").unwrap();
+    target.commit_then_renew();
+    assert_eq!(text.to_string(), "still usable");
+    target.import(&snapshot).unwrap();
+    assert_eq!(target.state_frontiers(), target.oplog_frontiers());
+}
+
+#[test]
+fn import_batch_snapshot_preserves_preexisting_pending_changes() {
+    let remote = LoroDoc::new_auto_commit();
+    remote.set_peer_id(72).unwrap();
+    remote.get_map("remote").insert("first", 1).unwrap();
+    let base = remote.export(ExportMode::all_updates()).unwrap();
+    let vv = remote.oplog_vv();
+    remote.get_map("remote").insert("later", 2).unwrap();
+    let pending = remote.export(ExportMode::updates(&vv)).unwrap();
+
+    let source = LoroDoc::new_auto_commit();
+    source.set_peer_id(73).unwrap();
+    source.get_map("source").insert("snapshot", 1).unwrap();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let vv = source.oplog_vv();
+    source.get_map("source").insert("update", 2).unwrap();
+    let update = source.export(ExportMode::updates(&vv)).unwrap();
+
+    let target = LoroDoc::new();
+    target.import(&pending).unwrap();
+    assert_eq!(pending_len(&target), 1);
+    let status = target.import_batch(&[snapshot, update]).unwrap();
+    assert!(status.pending.is_some());
+    assert_eq!(pending_len(&target), 1);
+    target.import(&base).unwrap();
+    source.import(&base).unwrap();
+    source.import(&pending).unwrap();
+    assert_eq!(pending_len(&target), 0);
+    assert_eq!(target.get_deep_value(), source.get_deep_value());
+    assert_eq!(target.oplog_vv(), source.oplog_vv());
+}
+
+#[test]
+fn import_batch_snapshot_panic_keeps_prefix_attached() {
+    let source = LoroDoc::new_auto_commit();
+    source.get_map("map").insert("snapshot", 1).unwrap();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let vv = source.oplog_vv();
+    source.get_map("map").insert("update", 2).unwrap();
+    let update = source.export(ExportMode::updates(&vv)).unwrap();
+    let blobs = [snapshot.clone(), update];
+    let target = LoroDoc::new_auto_commit();
+    crate::loro::panic_at_batch_import_blob_for_test(1);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = target.import_batch(&blobs);
+    }))
+    .is_err());
+    assert!(!target.is_detached());
+    assert!(!target.oplog().lock().batch_importing);
+    assert_eq!(target.oplog_vv(), vv);
+    assert_eq!(target.state_frontiers(), target.oplog_frontiers());
+    let expected = LoroDoc::new();
+    expected.import(&snapshot).unwrap();
+    assert_eq!(target.get_deep_value(), expected.get_deep_value());
+    target.import_batch(&blobs).unwrap();
+    assert_eq!(target.get_deep_value(), source.get_deep_value());
+    target.get_map("map").insert("local", 3).unwrap();
+}
+
+#[test]
+fn import_batch_snapshot_into_detached_empty_doc_only_updates_history() {
+    let source = LoroDoc::new_auto_commit();
+    source
+        .get_text("text")
+        .insert_unicode(0, "snapshot")
+        .unwrap();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let vv = source.oplog_vv();
+    source.get_text("text").insert_unicode(0, "update").unwrap();
+    let update = source.export(ExportMode::updates(&vv)).unwrap();
+    let target = LoroDoc::new();
+    target.detach();
+    target.import_batch(&[snapshot, update]).unwrap();
+    assert!(target.is_detached());
+    assert_eq!(target.state_frontiers(), Frontiers::default());
+    assert_eq!(target.oplog_vv(), source.oplog_vv());
+    assert_eq!(target.get_text("text").to_string(), "");
+    target.attach();
+    assert_eq!(target.get_deep_value(), source.get_deep_value());
+}
+
 fn corrupt_snapshot_state_bytes(snapshot: &mut [u8]) {
     let body_start = 22;
     let oplog_len =
@@ -84,7 +243,9 @@ fn make_json_list_update_with_four_ops(peer: u64) -> (LoroDoc, JsonSchema) {
     list.insert_with_txn(&mut txn, 1, "tail".into()).unwrap();
     txn.commit().unwrap();
 
-    let json = doc.export_json_updates(&Default::default(), &doc.oplog_vv(), false);
+    let json = doc
+        .export_json_updates(&Default::default(), &doc.oplog_vv(), false)
+        .unwrap();
     assert_eq!(json.changes.len(), 1);
     assert_eq!(json.changes[0].ops.len(), 4);
     (doc, json)
@@ -437,6 +598,46 @@ fn failed_import_batch_reparks_prebatch_pending_changes() {
     assert_eq!(dst.get_deep_value(), src.get_deep_value());
 }
 
+/// A rollback also restores which parked change holds an id, or an import after it
+/// compares with changes that are gone, or misses ones that came back.
+#[test]
+fn failed_import_batch_restores_which_parked_changes_hold_their_ids() {
+    let dep_doc = LoroDoc::new_auto_commit();
+    dep_doc.set_peer_id(1).unwrap();
+    dep_doc.get_text("t").insert_unicode(0, "x").unwrap();
+    let dep = dep_doc
+        .export(ExportMode::updates(&VersionVector::default()))
+        .unwrap();
+    let dep_vv = dep_doc.oplog_vv();
+    let writer = |text: &str| {
+        let doc = LoroDoc::new_auto_commit();
+        doc.import(&dep).unwrap();
+        doc.set_peer_id(7).unwrap();
+        doc.get_text("t").insert_unicode(1, text).unwrap();
+        doc.export(ExportMode::updates(&dep_vv)).unwrap()
+    };
+    let (a, b) = (writer("A"), writer("B"));
+
+    // Parked by the batch: gone with it, so `b` no longer conflicts.
+    let doc = LoroDoc::new();
+    doc.import_batch(&[a.clone(), malformed_binary_update(31)])
+        .expect_err("the malformed blob must fail the whole batch");
+    assert_eq!(pending_len(&doc), 0);
+    doc.import(&b).unwrap();
+    doc.import(&dep).unwrap();
+    assert_eq!(doc.get_text("t").to_string(), "xB");
+
+    // Parked before it, unlocked by it, and parked again.
+    let doc = LoroDoc::new();
+    doc.import(&a).unwrap();
+    doc.import_batch(&[dep.clone(), malformed_binary_update(31)])
+        .expect_err("the malformed blob must fail the whole batch");
+    assert_eq!(pending_len(&doc), 1);
+    assert!(matches!(doc.import(&b), Err(LoroError::UsedOpID { .. })));
+    doc.import(&dep).unwrap();
+    assert_eq!(doc.get_text("t").to_string(), "xA");
+}
+
 /// Changes are parked under the ID of the dep they are missing, so two peers waiting
 /// on the same change share one pending slot. When a batch appends to a slot that
 /// already held a pre-batch change, rollback has to trim its own entry off and keep
@@ -641,6 +842,27 @@ fn corrupt_snapshot_import_rolls_back_empty_doc() {
 }
 
 #[test]
+fn corrupt_snapshot_batch_preserves_empty_handles() {
+    let source = LoroDoc::new_auto_commit();
+    source
+        .get_text("text")
+        .insert_unicode(0, "snapshot")
+        .unwrap();
+    let mut snapshot = source.export(ExportMode::Snapshot).unwrap();
+    corrupt_snapshot_state_bytes(&mut snapshot);
+    let empty_update = LoroDoc::new().export(ExportMode::all_updates()).unwrap();
+    let target = LoroDoc::new_auto_commit();
+    let text = target.get_text("existing");
+    let before = target.get_deep_value();
+    assert!(target.import_batch(&[snapshot, empty_update]).is_err());
+    assert!(!target.is_detached());
+    assert_eq!(target.get_deep_value(), before);
+    assert_eq!(target.oplog_vv(), VersionVector::default());
+    text.insert_unicode(0, "usable").unwrap();
+    assert_eq!(text.to_string(), "usable");
+}
+
+#[test]
 fn snapshot_import_rejects_corrupt_inner_sstable_with_valid_envelope_checksum() {
     let src = LoroDoc::new_auto_commit();
     src.set_peer_id(9).unwrap();
@@ -752,7 +974,7 @@ fn binary_update_bypassing_validation(doc: &LoroDoc, json: serde_json::Value) ->
         let mut oplog = carrier.oplog().lock();
         let changes =
             crate::encoding::json_schema::decode_json_changes(json, &oplog.arena).unwrap();
-        crate::encoding::apply_decoded_changes_to_oplog(&mut oplog, changes);
+        crate::encoding::apply_decoded_changes_to_oplog(&mut oplog, changes).unwrap();
     }
     carrier
         .export(ExportMode::updates(&doc.oplog_vv()))
@@ -862,4 +1084,293 @@ fn import_batch_with_move_of_unknown_movable_list_elem_rolls_back() {
     doc.get_movable_list("list").mov(0, 1).unwrap();
     doc.commit_then_renew();
     assert_eq!(doc.state_frontiers(), doc.oplog_frontiers());
+}
+
+#[test]
+fn detached_text_import_that_unlocks_invalid_movable_list_ops_rolls_back() {
+    let (doc, _) = binary_update_moving_unknown_movable_list_elem();
+    let text_peer = LoroDoc::new_auto_commit();
+    text_peer.set_peer_id(2).unwrap();
+    text_peer
+        .import(&doc.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    text_peer
+        .get_text("t")
+        .insert(0, "unlock", PosType::Unicode)
+        .unwrap();
+    text_peer.commit_then_renew();
+    let text_update = text_peer
+        .export(ExportMode::updates(&doc.oplog_vv()))
+        .unwrap();
+    let bad = binary_update_bypassing_validation(
+        &text_peer,
+        serde_json::json!({
+            "schema_version": 1, "start_version": {}, "peers": ["2", "3"],
+            "changes": [{
+                "id": "0@1", "timestamp": 0, "deps": ["0@0"], "lamport": 8, "msg": null,
+                "ops": [{
+                    "container": "cid:root-list:MovableList", "counter": 0,
+                    "content": {"type": "move", "from": 0, "to": 1, "elem_id": "L99@0"}
+                }]
+            }]
+        }),
+    );
+    let vv = doc.oplog_vv();
+    let frontiers = doc.oplog_frontiers();
+    let state = doc.get_deep_value();
+    doc.detach();
+    doc.import(&bad).unwrap();
+    let pending_before = doc.oplog().lock().pending_changes_len();
+    assert!(pending_before > 0);
+    let err = doc.import(&text_update).unwrap_err();
+    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert!(doc.is_detached());
+    assert_eq!(doc.oplog().lock().pending_changes_len(), pending_before);
+    doc.attach();
+    assert_doc_unchanged(&doc, &vv, &frontiers, &state);
+}
+
+fn pending_snapshot_fixture(shallow: bool) -> (LoroDoc, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let source = LoroDoc::new_auto_commit();
+    source.set_peer_id(1).unwrap();
+    source.get_text("text").insert_unicode(0, "base").unwrap();
+    source.commit_then_renew();
+    let root = source.state_frontiers();
+    source
+        .get_text("untouched")
+        .insert_unicode(0, "lazy")
+        .unwrap();
+    let snapshot = source
+        .export(if shallow {
+            ExportMode::shallow_snapshot(&root)
+        } else {
+            ExportMode::Snapshot
+        })
+        .unwrap();
+    let vv = source.oplog_vv();
+    source
+        .get_text("text")
+        .insert_unicode(4, " pending")
+        .unwrap();
+    let update = source.export(ExportMode::updates(&vv)).unwrap();
+    let all = source.export(ExportMode::all_updates()).unwrap();
+    (source, snapshot, update, all)
+}
+
+#[test]
+fn pending_snapshot_preserves_lazy_state() {
+    use crate::HandlerTrait;
+    for shallow in [false, true] {
+        for batch in [false, true] {
+            let (source, snapshot, update, _) = pending_snapshot_fixture(shallow);
+            let target = LoroDoc::new_auto_commit();
+            target.import(&update).unwrap();
+            if batch {
+                let empty = LoroDoc::new().export(ExportMode::all_updates()).unwrap();
+                target.import_batch(&[snapshot, empty]).unwrap();
+            } else {
+                target.import(&snapshot).unwrap();
+            }
+            let idx = target.get_text("untouched").idx();
+            // Replay-only shallow snapshots necessarily replay the retained tail.
+            if !shallow {
+                assert!(!target.app_state().lock().store.has_decoded_state(idx));
+            }
+            assert_eq!(pending_len(&target), 0);
+            assert_eq!(target.get_deep_value(), source.get_deep_value());
+        }
+    }
+}
+
+#[test]
+fn pending_snapshot_failure_restores_pending_handles_and_events() {
+    for shallow in [false, true] {
+        for batch in [false, true] {
+            let (source, snapshot, update, all) = pending_snapshot_fixture(shallow);
+            let target = LoroDoc::new_auto_commit();
+            let text = target.get_text("text");
+            target.import(&update).unwrap();
+            let before = target.get_deep_value();
+            let pending_before = target.export_pending_updates().unwrap();
+            let events = Arc::new(AtomicUsize::new(0));
+            let count = events.clone();
+            let _sub = target.subscribe_root(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            }));
+            // A suffix failure exercises the batch-wide checkpoint, after pending
+            // was successfully unlocked by the snapshot. Standalone fails its apply.
+            let result = if batch {
+                let (_, mut bad) = make_json_list_update_with_four_ops(91);
+                move_last_list_insert_far_out_of_bounds(&mut bad);
+                bad.changes[0].deps = source.oplog_frontiers().iter().collect();
+                // Resolve Lamport against this real dependency, as normal JSON import does.
+                let carrier = LoroDoc::new();
+                carrier.detach();
+                carrier.import(&all).unwrap();
+                carrier
+                    .import_json_updates(serde_json::to_string(&bad).unwrap())
+                    .unwrap();
+                let suffix = carrier
+                    .export(ExportMode::updates(&source.oplog_vv()))
+                    .unwrap();
+                target.import_batch(&[snapshot.clone(), suffix])
+            } else {
+                fail_next_import_state_apply_for_test();
+                target.import(&snapshot)
+            };
+            assert!(result.is_err(), "shallow={shallow}, batch={batch}");
+            assert!(!target.is_detached());
+            assert!(
+                target.oplog_vv().is_empty(),
+                "shallow={shallow}, batch={batch}"
+            );
+            assert!(target.state_frontiers().is_empty());
+            assert_eq!(target.get_deep_value(), before);
+            assert_eq!(target.export_pending_updates().unwrap(), pending_before);
+            assert_eq!(
+                events.load(Ordering::SeqCst),
+                0,
+                "shallow={shallow}, batch={batch}"
+            );
+            assert!(target.drop_pending_events().is_empty());
+            target.import(&snapshot).unwrap();
+            assert_eq!(pending_len(&target), 0);
+            assert_eq!(text.to_string(), source.get_text("text").to_string());
+            assert_eq!(target.state_frontiers(), target.oplog_frontiers());
+            // Retry from the restored pending against full updates also stays usable.
+            let replay = LoroDoc::new();
+            replay.import(&all).unwrap();
+            assert_eq!(target.get_deep_value(), replay.get_deep_value());
+        }
+    }
+}
+
+#[test]
+fn pending_snapshot_decode_failure_keeps_parked_changes() {
+    for shallow in [false, true] {
+        let (source, mut snapshot, update, all) = pending_snapshot_fixture(shallow);
+        corrupt_snapshot_state_bytes(&mut snapshot);
+        let target = LoroDoc::new();
+        target.import(&update).unwrap();
+        let before = target.get_deep_value();
+        assert!(target.import(&snapshot).is_err());
+        assert_eq!(pending_len(&target), 1);
+        assert_eq!(target.get_deep_value(), before);
+        target.import(&all).unwrap();
+        assert_eq!(target.get_deep_value(), source.get_deep_value());
+    }
+}
+
+#[test]
+fn pending_snapshot_rejects_pruned_dependency_without_losing_pending() {
+    let source = LoroDoc::new_auto_commit();
+    source.set_peer_id(1).unwrap();
+    source.get_map("map").insert("seed", 0).unwrap();
+    source.commit_then_renew();
+    let old = source.fork();
+    old.set_peer_id(2).unwrap();
+    let vv = source.oplog_vv();
+    old.get_map("map").insert("concurrent", 1).unwrap();
+    let update = old.export(ExportMode::updates(&vv)).unwrap();
+    source.get_map("map").insert("newer", 2).unwrap();
+    source.commit_then_renew();
+    let snapshot = source
+        .export(ExportMode::shallow_snapshot(&source.state_frontiers()))
+        .unwrap();
+    for batch in [false, true] {
+        let target = LoroDoc::new();
+        target.import(&update).unwrap();
+        let before = target.get_deep_value();
+        let result = if batch {
+            let empty = LoroDoc::new().export(ExportMode::all_updates()).unwrap();
+            target.import_batch(&[snapshot.clone(), empty])
+        } else {
+            target.import(&snapshot)
+        };
+        assert!(result.is_err());
+        assert!(!target.is_detached());
+        assert!(target.oplog_vv().is_empty());
+        assert_eq!(pending_len(&target), 1);
+        assert_eq!(target.get_deep_value(), before);
+        // A full-history retry resolves it; nothing was silently discarded.
+        target
+            .import(&source.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        source.import(&update).unwrap();
+        assert_eq!(target.get_deep_value(), source.get_deep_value());
+    }
+}
+
+#[test]
+fn pending_snapshot_rejects_conflicting_known_ids_atomically() {
+    let (source, _, update, _) = pending_snapshot_fixture(false);
+    for batch in [false, true] {
+        let target = LoroDoc::new();
+        target.import(&update).unwrap();
+        let before = target.get_deep_value();
+        // A snapshot supplies the pending ids with different content.
+        let conflict = LoroDoc::new_auto_commit();
+        conflict.set_peer_id(1).unwrap();
+        conflict
+            .get_text("text")
+            .insert_unicode(0, &"x".repeat(64))
+            .unwrap();
+        let snapshot = conflict.export(ExportMode::Snapshot).unwrap();
+        let result = if batch {
+            let empty = LoroDoc::new().export(ExportMode::all_updates()).unwrap();
+            target.import_batch(&[snapshot, empty])
+        } else {
+            target.import(&snapshot)
+        };
+        assert!(
+            matches!(result, Err(LoroError::UsedOpID { .. })),
+            "{result:?}"
+        );
+        assert_eq!(pending_len(&target), 1);
+        assert_eq!(target.get_deep_value(), before);
+        assert!(target.oplog_vv().is_empty());
+        target
+            .import(&source.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        assert_eq!(target.get_deep_value(), source.get_deep_value());
+    }
+}
+
+#[test]
+fn pending_snapshot_preserves_first_claimant_of_lossy_duplicates() {
+    let source = LoroDoc::new_auto_commit();
+    source.set_peer_id(1).unwrap();
+    source.get_map("map").insert("seed", 0).unwrap();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+    let vv = source.oplog_vv();
+    source
+        .get_map("map")
+        .insert("number", f64::INFINITY)
+        .unwrap();
+    let update = source.export(ExportMode::updates(&vv)).unwrap();
+    let json = source
+        .export_json_updates(&vv, &source.oplog_vv(), false)
+        .unwrap();
+    for batch in [false, true] {
+        let target = LoroDoc::new();
+        // JSON turns infinity into null. The first parked claimant stays null,
+        // even after a binary overlap is accepted with JSON-lossy comparison.
+        target
+            .import_json_updates(serde_json::to_string(&json).unwrap())
+            .unwrap();
+        target
+            .import_with_history_mode(&update, Default::default(), true)
+            .unwrap();
+        if batch {
+            let empty = LoroDoc::new().export(ExportMode::all_updates()).unwrap();
+            target.import_batch(&[snapshot.clone(), empty]).unwrap();
+        } else {
+            target.import(&snapshot).unwrap();
+        }
+        assert_eq!(pending_len(&target), 0);
+        assert_eq!(
+            target.get_map("map").get("number").unwrap(),
+            crate::LoroValue::Null
+        );
+    }
 }
