@@ -15,6 +15,10 @@ history export, arbitrary historical causal queries, full-state enumeration and
 failure rollback can still traverse their requested inputs. Application adoption
 and its durable acceptance/Unknown behavior require separate qualification.
 
+## Transaction boundary
+
+`LoroDoc::fork_cow` commits pending auto-commit edits on the source before duplicating its state and history. Under the same barrier, it refuses an open explicit transaction without committing it. Explicit edits are already visible to source reads and can advance frontiers, but their change is not yet in the committed store. Forking at that point would copy a frontier that the new branch cannot resolve. The native fork tests distinguish visible pending text from a committed change in the source and branch.
+
 ## String metadata
 
 `arena/str_arena.rs` stores the Unicode-to-byte index and sealed-segment

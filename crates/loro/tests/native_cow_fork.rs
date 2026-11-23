@@ -1,5 +1,5 @@
 //! Native branch ownership controls. Snapshot import is a test oracle only.
-use loro::{ExportMode, LoroDoc, LoroText};
+use loro::{CommitOptions, ExportMode, LoroDoc, LoroError, LoroText};
 
 fn base() -> LoroDoc {
     let doc = LoroDoc::new();
@@ -8,6 +8,78 @@ fn base() -> LoroDoc {
     doc.get_map("meta").insert("base", 1).unwrap();
     doc.commit();
     doc
+}
+
+#[test]
+fn fork_cow_commits_pending_auto_commit_edits_before_snapshotting() {
+    let source = base();
+    let settled = source.state_frontiers();
+    source.get_text("text").insert(0, "!").unwrap();
+
+    assert_eq!(source.get_pending_txn_len(), 1);
+    assert_eq!(source.get_text("text").to_string(), "!A界🙂Z");
+    let edited_tip = source.state_frontiers();
+    let edited_vv = source.oplog_vv();
+    assert_ne!(edited_tip, settled);
+    assert_eq!(source.oplog_frontiers(), edited_tip);
+    let pending_id = edited_tip.iter().next().unwrap();
+    assert!(source.try_get_change(pending_id).unwrap().is_none());
+
+    let fork = source.fork_cow().unwrap();
+    for doc in [&source, &fork] {
+        assert_eq!(doc.get_pending_txn_len(), 0);
+        assert_eq!(doc.get_text("text").to_string(), "!A界🙂Z");
+        assert_eq!(doc.state_frontiers(), edited_tip);
+        assert_eq!(doc.oplog_frontiers(), edited_tip);
+        assert_eq!(doc.state_vv(), edited_vv);
+        assert_eq!(doc.oplog_vv(), edited_vv);
+        assert!(doc.try_get_change(pending_id).unwrap().is_some());
+    }
+}
+
+#[test]
+fn fork_cow_refuses_an_open_explicit_transaction_without_committing_it() {
+    let source = base();
+    source.commit_with(CommitOptions::new().immediate_renew(false));
+    let mut txn = source.inner().txn().unwrap();
+    source
+        .inner()
+        .get_text("text")
+        .insert_with_txn_utf8(&mut txn, 0, "!")
+        .unwrap();
+    let pending_tip = source.state_frontiers();
+    let pending_vv = source.oplog_vv();
+    let pending_id = pending_tip.iter().next().unwrap();
+    assert!(!txn.is_empty());
+    assert_eq!(source.get_pending_txn_len(), 0);
+    assert_eq!(source.get_text("text").to_string(), "!A界🙂Z");
+    assert!(source.try_get_change(pending_id).unwrap().is_none());
+
+    let result = source.fork_cow();
+    assert_eq!(source.get_pending_txn_len(), 0);
+    assert_eq!(source.get_text("text").to_string(), "!A界🙂Z");
+    assert_eq!(source.state_frontiers(), pending_tip);
+    assert_eq!(source.oplog_frontiers(), pending_tip);
+    assert_eq!(source.oplog_vv(), pending_vv);
+    assert!(source.try_get_change(pending_id).unwrap().is_none());
+    match result {
+        Err(LoroError::TransactionError(_)) => {}
+        Err(err) => panic!("expected a transaction error, got {err:?}"),
+        Ok(fork) => panic!(
+            "fork copied an open transaction: text {:?}, state {:?}, oplog {:?}, change present {}",
+            fork.get_text("text").to_string(),
+            fork.state_frontiers(),
+            fork.oplog_frontiers(),
+            fork.try_get_change(pending_id).unwrap().is_some(),
+        ),
+    }
+
+    txn.commit().unwrap();
+    let fork = source.fork_cow().unwrap();
+    assert_eq!(fork.get_text("text").to_string(), "!A界🙂Z");
+    assert_eq!(fork.oplog_frontiers(), pending_tip);
+    assert_eq!(fork.oplog_vv(), pending_vv);
+    assert!(fork.try_get_change(pending_id).unwrap().is_some());
 }
 
 #[test]

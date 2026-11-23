@@ -179,8 +179,14 @@ impl LoroDoc {
         LoroDoc::_new(doc)
     }
 
-    /// Create an independent native COW branch of attached, settled state.
-    /// Retains immutable native payloads, with private mutable indexes and caches.
+    /// Create an independent native COW branch of an attached document.
+    ///
+    /// Pending auto-commit edits are committed on the source before the branch
+    /// is created. The branch includes those edits and shares immutable native
+    /// payloads, but owns its mutable indexes and caches.
+    ///
+    /// If an explicit transaction opened through [`Self::inner`] is still open,
+    /// return [`LoroError::TransactionError`] without committing it or creating a branch.
     pub fn fork_cow(&self) -> LoroResult<Self> {
         Ok(LoroDoc::_new(self.doc.fork_cow()?))
     }
@@ -1542,6 +1548,9 @@ impl LoroDoc {
     }
 
     /// Get the absolute position of the given cursor.
+    ///
+    /// Returns [`CannotFindRelativePosition::HistoryCleared`] if resolving a deleted
+    /// anchor needs history that was trimmed from the document.
     ///
     /// # Example
     ///

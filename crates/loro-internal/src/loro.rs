@@ -202,7 +202,8 @@ impl LoroDoc {
         LoroDoc { inner }
     }
 
-    /// Native immutable-payload branch of an attached, settled document.
+    /// Native immutable-payload branch of an attached document after its auto-commit barrier.
+    /// An open explicit transaction is refused without committing it.
     /// No export/import, subscriptions, mutable config, or read caches cross owners.
     pub fn fork_cow(&self) -> LoroResult<Self> {
         self.with_barrier(|| {
@@ -213,6 +214,11 @@ impl LoroDoc {
             }
             let source_oplog = self.oplog.lock();
             let source_state = self.state.lock();
+            if source_state.is_in_txn() {
+                return Err(LoroError::TransactionError(
+                    "cannot fork while an explicit transaction is open; commit it first".into(),
+                ));
+            }
             let arena = self.arena.fork_cow();
             let config = self.config.fork();
             let visible_op_count =
@@ -3814,10 +3820,13 @@ impl LoroDoc {
                         tracing::error!("Cannot find id {}", id);
                         return Err(CannotFindRelativePosition::IdNotFound.into());
                     };
+                    let before_frontiers: Frontiers = oplog.dag.find_deps_of_id(delete_op_id);
+                    if oplog.dag.is_before_shallow_root(&before_frontiers) {
+                        return Err(CannotFindRelativePosition::HistoryCleared.into());
+                    }
+                    let before = frontiers_to_vv_or_not_found(&oplog, &before_frontiers)?;
                     // Should use persist mode so that it will force all the diff calculators to use the `checkout` mode
                     let mut diff_calc = DiffCalculator::new(true);
-                    let before_frontiers: Frontiers = oplog.dag.find_deps_of_id(delete_op_id);
-                    let before = frontiers_to_vv_or_not_found(&oplog, &before_frontiers)?;
                     // TODO: PERF: it doesn't need to calc the effects here
                     diff_calc.try_calc_diff_internal(
                         &oplog,

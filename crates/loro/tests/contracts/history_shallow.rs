@@ -157,6 +157,61 @@ fn shallow_snapshot_cursor_and_meta_follow_contract() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn check_trimmed_deleted_text_cursor(state_only: bool) -> anyhow::Result<()> {
+    let source = LoroDoc::new();
+    source.set_peer_id(10)?;
+    let text = source.get_text("text");
+    text.insert_utf8(0, "abcdef")?;
+    source.commit();
+    let retained_frontiers = source.oplog_frontiers();
+    let deleted = text.get_cursor(2, Side::Left).unwrap();
+    assert_eq!(source.get_cursor_pos(&deleted)?.current.pos, 2);
+
+    text.delete_utf8(0, 3)?;
+    source.commit();
+    let resolved = source.get_cursor_pos(&deleted)?.current;
+    assert_eq!(resolved.pos, 0);
+
+    let retained = LoroDoc::new();
+    let snapshot = source.export(ExportMode::shallow_snapshot(&retained_frontiers))?;
+    assert!(retained.import(&snapshot)?.pending.is_none());
+    assert_eq!(retained.shallow_since_frontiers(), retained_frontiers);
+    assert_eq!(retained.get_cursor_pos(&deleted)?.current, resolved);
+
+    let tip = source.oplog_frontiers();
+    let mode = if state_only {
+        ExportMode::state_only(Some(&tip))
+    } else {
+        ExportMode::shallow_snapshot(&tip)
+    };
+    let trimmed = LoroDoc::new();
+    assert!(trimmed.import(&source.export(mode)?)?.pending.is_none());
+    assert!(trimmed.is_shallow());
+    let deleted_id = deleted.id.unwrap();
+    assert!(trimmed
+        .shallow_since_vv()
+        .get(&deleted_id.peer)
+        .is_some_and(|end| *end > deleted_id.counter));
+    assert_eq!(trimmed.state_frontiers(), tip);
+    assert_eq!(trimmed.get_text("text").to_string(), "def");
+    let result = trimmed.get_cursor_pos(&deleted);
+    assert!(
+        matches!(result, Err(CannotFindRelativePosition::HistoryCleared)),
+        "expected a history limit for the original cursor, got {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn trimmed_deleted_text_cursor_in_shallow_snapshot() -> anyhow::Result<()> {
+    check_trimmed_deleted_text_cursor(false)
+}
+
+#[test]
+fn trimmed_deleted_text_cursor_in_state_only_snapshot() -> anyhow::Result<()> {
+    check_trimmed_deleted_text_cursor(true)
+}
+
 #[test]
 fn updates_range_import_batch_and_compaction_follow_contract() -> anyhow::Result<()> {
     let doc = LoroDoc::new();

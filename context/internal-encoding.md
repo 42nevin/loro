@@ -339,6 +339,10 @@ JSON, batches, detached docs, future deps, post-error writes and roundtrips), an
 `pending_changes.rs::shallow_cut_tests` (legacy pending replay and parked text
 arena retention). Cases are adapted from community PR #1083 for issue #1068.
 
+### Deleted cursor lookups on shallow history
+
+`LoroDoc::get_cursor_pos` can recover a deleted anchor if the history before the deleting operation is replayable. A shallow snapshot can retain the deleting operation while trimming its predecessors; converting its predecessor frontier to a version vector can succeed for re-export without making that frontier available to the replay DAG. The cursor query checks their retention before attempting replay and returns `HistoryCleared` when the predecessor is unavailable. A cursor whose target ID was trimmed can still resolve when the shallow root and retained suffix suffice, so the check is not based solely on the target ID.
+
 ### Persisting remote pending updates
 
 Normal snapshot/update exports cover applied history and exclude remote changes
